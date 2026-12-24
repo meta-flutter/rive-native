@@ -1,16 +1,18 @@
 #!/bin/bash
 #
-# Build XCFrameworks for iOS and macOS SPM support
+# Build the RiveNative XCFrameworks for Swift Package Manager.
 #
 # Usage:
 #   ./build_xcframework.sh ios      # Build iOS XCFramework
 #   ./build_xcframework.sh macos    # Build macOS XCFramework
 #   ./build_xcframework.sh all      # Build both
 #
-# Prerequisites:
-#   - Run build.sh first to build the static libraries WITH no-lto flag
-#   - iOS: ./build.sh release ios no-lto flutter-runtime && ./build.sh release ios emulator no-lto flutter-runtime
-#   - macOS: ./build.sh release no-lto flutter-runtime
+# Prerequisites (build.sh first; LTO is fine, the framework link runs it):
+#   - iOS: ./build.sh release ios flutter-runtime && ./build.sh release ios emulator flutter-runtime
+#   - macOS: ./build.sh release flutter-runtime
+#
+# The runtime ships as a dynamic framework because Dart finds its functions
+# with dlsym, and Xcode's archive strip removes them from an app executable.
 #
 # After building, run update_spm_package.sh to update Package.swift with version and checksums.
 #
@@ -25,85 +27,128 @@ BUILD_DIR="$SCRIPT_DIR/build"
 IOS_OUTPUT_DIR="$BUILD_DIR/iphoneos"
 MACOS_OUTPUT_DIR="$BUILD_DIR/macosx"
 
-# Libraries to include in the merged static library
-# These must match what's linked in the podspec
-IOS_LIBS=(
-    "librive_native.a"
-    "librive.a"
-    "librive_pls_renderer.a"
-    "librive_yoga.a"
-    "librive_harfbuzz.a"
-    "librive_sheenbidi.a"
-    "librive_decoders.a"
-    "liblibpng.a"
-    "libzlib.a"
-    "liblibjpeg.a"
-    "liblibwebp.a"
-    "libminiaudio.a"
-    "libluau_vm.a"
-)
-
-# macOS has additional libraries for scripting workspace
-MACOS_LIBS=(
-    "${IOS_LIBS[@]}"
-    "librive_scripting_workspace.a"
-    "libspirv_cross.a"
-    "libluau_compiler.a"
-    "libluau_analyzer.a"
-    "libstylua_ffi.a"
-    "libbrotli.a"
-)
-
 FRAMEWORK_NAME="RiveNative"
 
-# Check if a library contains LLVM bitcode (built with LTO)
-check_for_bitcode() {
-    local lib_path="$1"
-    if otool -l "$lib_path" 2>&1 | grep -q "is an LLVM bit-code file"; then
-        echo "ERROR: $lib_path contains LLVM bitcode (built with LTO)"
-        echo "XCFramework requires native object code. Rebuild with 'no-lto' flag:"
-        echo "  ./build.sh release no-lto flutter-runtime"
-        return 1
-    fi
-    return 0
-}
+# CFBundleShortVersionString allows only major.minor.patch digits, so
+# 0.2.0-dev.5+3 becomes 0.2.0.
+VERSION="$(tr -d '[:space:]' < "$PACKAGE_DIR/version.txt")"
+VERSION="${VERSION%%[-+]*}"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "Error: no major.minor.patch version in $PACKAGE_DIR/version.txt"
+    exit 1
+fi
 
 print_usage() {
     echo "Usage: $0 <platform>"
     echo "  platform: ios, macos, or all"
     echo ""
-    echo "IMPORTANT: Libraries must be built with 'no-lto' flag for XCFramework compatibility!"
-    echo ""
     echo "Prerequisites:"
-    echo "  iOS:   ./build.sh release ios no-lto flutter-runtime && ./build.sh release ios emulator no-lto flutter-runtime"
-    echo "  macOS: ./build.sh release no-lto flutter-runtime"
+    echo "  iOS:   ./build.sh release ios flutter-runtime && ./build.sh release ios emulator flutter-runtime"
+    echo "  macOS: ./build.sh release flutter-runtime"
     echo ""
     echo "After building, run update_spm_package.sh to update Package.swift with version and checksums."
 }
 
-merge_static_libs() {
-    local output_lib="$1"
-    local lib_dir="$2"
-    shift 2
-    local libs=("$@")
-
-    local lib_paths=()
-    for lib in "${libs[@]}"; do
-        local lib_path="$lib_dir/$lib"
-        if [[ -f "$lib_path" ]]; then
-            lib_paths+=("$lib_path")
-        else
-            echo "Warning: $lib not found in $lib_dir, skipping"
-        fi
-    done
-
-    if [[ ${#lib_paths[@]} -eq 0 ]]; then
-        echo "Error: No libraries found to merge"
+# Links every archive in a build directory into one dynamic library.
+#   $1 output path  $2 sdk  $3 deployment target flag  $4 install name  $5 lib dir
+#   $6 dSYM path
+link_dylib() {
+    local out="$1" sdk="$2" min_flag="$3" install_name="$4" lib_dir="$5"
+    local dsym="$6"
+    local archive="$lib_dir/librive_native.a"
+    if [[ ! -f "$archive" ]]; then
+        echo "Error: $archive not found"
         return 1
     fi
 
-    echo "Merging ${#lib_paths[@]} libraries into $output_lib"
-    libtool -static -o "$output_lib" "${lib_paths[@]}"
+    local lib_archs archs=() arch
+    lib_archs="$(lipo -archs "$archive")"
+    for arch in $lib_archs; do archs+=(-arch "$arch"); done
+
+    # librive_native.a holds the FFI functions, which only dlsym references,
+    # so it is force-loaded; the other archives contribute what it uses.
+    local libs=() lib
+    for lib in "$lib_dir"/lib*.a; do
+        lib="$(basename "$lib" .a)"
+        [[ "$lib" == "librive_native" ]] || libs+=("-l${lib#lib}")
+    done
+
+    # Export the visible C functions of librive_native.a (every symbol Dart
+    # looks up) and ReadWriteRing, which the plugin links. Everything else
+    # stays internal, so LTO and dead stripping can remove it.
+    local exports="$out.exports"
+    { nm -gUm "$archive" | grep -v 'private external' | awk '{print $NF}' |
+        grep '^_[A-Za-z]'; echo '__ZN13ReadWriteRing*'; } |
+        LC_ALL=C sort -u > "$exports"
+    if ! grep -qx _loadRiveFile "$exports"; then
+        echo "Error: no FFI functions found in $archive"
+        return 1
+    fi
+
+    # The pointer lock hides the macOS cursor through AppKit.
+    local appkit=""
+    if [ "$sdk" = macosx ]; then
+        appkit="-framework AppKit"
+    fi
+
+    echo "Linking $out ($sdk: $lib_archs)"
+    xcrun --sdk "$sdk" clang++ -dynamiclib "${archs[@]}" "$min_flag" \
+        -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
+        -install_name "$install_name" \
+        -Wl,-exported_symbols_list,"$exports" -Wl,-dead_strip \
+        -Wl,-force_load,"$archive" -L"$lib_dir" "${libs[@]}" \
+        -framework Foundation -framework Metal -framework CoreGraphics \
+        -framework CoreText -framework ImageIO -framework AudioToolbox \
+        -framework AVFAudio $appkit \
+        -o "$out"
+    # The dSYM keeps the function names that crash reports need.
+    dsymutil "$out" -o "$dsym"
+    strip -x "$out"
+
+    # A name missing from the exports fails only at runtime, in dlsym.
+    local exported missing
+    for arch in $lib_archs; do
+        exported="$(nm -gUj -arch "$arch" "$out" | LC_ALL=C sort -u)"
+        missing="$(LC_ALL=C comm -23 <(grep -v '\*' "$exports") <(echo "$exported"))"
+        grep -q ReadWriteRing <<< "$exported" || missing+=" ReadWriteRing"
+        if [[ -n "$missing" ]]; then
+            echo "Error: $out ($arch) does not export:" $missing
+            return 1
+        fi
+    done
+    rm "$exports"
+}
+
+# Writes a framework Info.plist.  $1 path  $2 extra keys
+# CFBundleVersion stays 1.0: Apple's older reference wants its first integer above 0.
+write_info_plist() {
+    cat > "$1" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>$FRAMEWORK_NAME</string>
+    <key>CFBundleIdentifier</key><string>app.rive.RiveNative</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>$FRAMEWORK_NAME</string>
+    <key>CFBundlePackageType</key><string>FMWK</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleVersion</key><string>1.0</string>
+$2
+</dict>
+</plist>
+EOF
+}
+
+# iOS frameworks are flat bundles.  $1 framework dir  $2 binary  $3 platform
+assemble_ios_framework() {
+    mkdir -p "$1"
+    mv "$2" "$1/$FRAMEWORK_NAME"
+    write_info_plist "$1/Info.plist" \
+        "    <key>MinimumOSVersion</key><string>13.0</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>$3</string></array>"
+    cp "$PACKAGE_DIR/ios/Resources/PrivacyInfo.xcprivacy" "$1/"
 }
 
 # Zip the XCFramework
@@ -130,9 +175,10 @@ zip_xcframework() {
     # Remove old zip if exists
     rm -f "$zip_path"
 
-    # Create zip (from the output directory to get correct paths)
+    # Create zip (from the output directory to get correct paths). -y keeps
+    # the macOS framework's symlinks, which codesign requires.
     pushd "$output_dir" > /dev/null
-    zip -r "$(basename "$zip_path")" "$(basename "$xcframework_path")"
+    zip -ry "$(basename "$zip_path")" "$(basename "$xcframework_path")"
     popd > /dev/null
 
     echo "Created $zip_path"
@@ -144,51 +190,21 @@ build_ios_xcframework() {
     local IOS_DEVICE_DIR="$BUILD_DIR/iphoneos/bin/release"
     local IOS_SIM_DIR="$BUILD_DIR/iphoneos/bin/emulator"
     local TEMP_DIR="$IOS_OUTPUT_DIR/temp_ios"
+    local install_name="@rpath/$FRAMEWORK_NAME.framework/$FRAMEWORK_NAME"
 
-    # Verify build directories exist
-    if [[ ! -d "$IOS_DEVICE_DIR" ]]; then
-        echo "Error: iOS device build not found at $IOS_DEVICE_DIR"
-        echo "Run: ./build.sh release ios no-lto flutter-runtime"
-        exit 1
-    fi
-
-    if [[ ! -d "$IOS_SIM_DIR" ]]; then
-        echo "Error: iOS simulator build not found at $IOS_SIM_DIR"
-        echo "Run: ./build.sh release ios emulator no-lto flutter-runtime"
-        exit 1
-    fi
-
-    # Check for bitcode (LTO) - XCFramework doesn't support bitcode libraries
-    echo "Checking for bitcode in libraries..."
-    if ! check_for_bitcode "$IOS_DEVICE_DIR/librive_native.a"; then
-        exit 1
-    fi
-
-    # Create temp directory
     rm -rf "$TEMP_DIR"
-    mkdir -p "$TEMP_DIR/device"
-    mkdir -p "$TEMP_DIR/simulator"
+    mkdir -p "$TEMP_DIR/device" "$TEMP_DIR/simulator"
 
-    # Merge static libraries
-    echo "Merging device libraries..."
-    merge_static_libs "$TEMP_DIR/device/lib${FRAMEWORK_NAME}.a" "$IOS_DEVICE_DIR" "${IOS_LIBS[@]}"
-
-    echo "Merging simulator libraries..."
-    merge_static_libs "$TEMP_DIR/simulator/lib${FRAMEWORK_NAME}.a" "$IOS_SIM_DIR" "${IOS_LIBS[@]}"
-
-    # Copy headers - preserve rive_native/ prefix for includes
-    mkdir -p "$TEMP_DIR/headers/rive_native"
-    cp -r "$SCRIPT_DIR/include/rive_native/"* "$TEMP_DIR/headers/rive_native/"
-
-    # Create module.modulemap
-    cat > "$TEMP_DIR/headers/module.modulemap" << 'EOF'
-module RiveNative {
-    header "rive_native/external.hpp"
-    header "rive_native/external_objc.h"
-    header "rive_native/rive_binding.hpp"
-    export *
-}
-EOF
+    local dev="$TEMP_DIR/device" sim="$TEMP_DIR/simulator"
+    link_dylib "$dev/$FRAMEWORK_NAME" iphoneos -mios-version-min=13.0 \
+        "$install_name" "$IOS_DEVICE_DIR" "$dev/$FRAMEWORK_NAME.framework.dSYM"
+    link_dylib "$sim/$FRAMEWORK_NAME" iphonesimulator \
+        -mios-simulator-version-min=13.0 "$install_name" "$IOS_SIM_DIR" \
+        "$sim/$FRAMEWORK_NAME.framework.dSYM"
+    assemble_ios_framework "$dev/$FRAMEWORK_NAME.framework" \
+        "$dev/$FRAMEWORK_NAME" iPhoneOS
+    assemble_ios_framework "$sim/$FRAMEWORK_NAME.framework" \
+        "$sim/$FRAMEWORK_NAME" iPhoneSimulator
 
     # Create XCFramework
     local XCFRAMEWORK_PATH="$IOS_OUTPUT_DIR/${FRAMEWORK_NAME}_ios.xcframework"
@@ -196,10 +212,10 @@ EOF
 
     echo "Creating XCFramework..."
     xcodebuild -create-xcframework \
-        -library "$TEMP_DIR/device/lib${FRAMEWORK_NAME}.a" \
-        -headers "$TEMP_DIR/headers" \
-        -library "$TEMP_DIR/simulator/lib${FRAMEWORK_NAME}.a" \
-        -headers "$TEMP_DIR/headers" \
+        -framework "$dev/$FRAMEWORK_NAME.framework" \
+        -debug-symbols "$dev/$FRAMEWORK_NAME.framework.dSYM" \
+        -framework "$sim/$FRAMEWORK_NAME.framework" \
+        -debug-symbols "$sim/$FRAMEWORK_NAME.framework.dSYM" \
         -output "$XCFRAMEWORK_PATH"
 
     # Cleanup
@@ -228,41 +244,22 @@ build_macos_xcframework() {
 
     local MACOS_DIR="$BUILD_DIR/macosx/bin/release"
     local TEMP_DIR="$MACOS_OUTPUT_DIR/temp_macos"
+    # macOS frameworks are versioned bundles.
+    local fw="$TEMP_DIR/$FRAMEWORK_NAME.framework"
 
-    # Verify build directory exists
-    if [[ ! -d "$MACOS_DIR" ]]; then
-        echo "Error: macOS build not found at $MACOS_DIR"
-        echo "Run: ./build.sh release no-lto flutter-runtime"
-        exit 1
-    fi
-
-    # Check for bitcode (LTO) - XCFramework doesn't support bitcode libraries
-    echo "Checking for bitcode in libraries..."
-    if ! check_for_bitcode "$MACOS_DIR/librive_native.a"; then
-        exit 1
-    fi
-
-    # Create temp directory
     rm -rf "$TEMP_DIR"
-    mkdir -p "$TEMP_DIR/lib"
+    mkdir -p "$fw/Versions/A/Resources"
 
-    # Merge static libraries
-    echo "Merging macOS libraries..."
-    merge_static_libs "$TEMP_DIR/lib/lib${FRAMEWORK_NAME}.a" "$MACOS_DIR" "${MACOS_LIBS[@]}"
-
-    # Copy headers - preserve rive_native/ prefix for includes
-    mkdir -p "$TEMP_DIR/headers/rive_native"
-    cp -r "$SCRIPT_DIR/include/rive_native/"* "$TEMP_DIR/headers/rive_native/"
-
-    # Create module.modulemap
-    cat > "$TEMP_DIR/headers/module.modulemap" << 'EOF'
-module RiveNative {
-    header "rive_native/external.hpp"
-    header "rive_native/external_objc.h"
-    header "rive_native/rive_binding.hpp"
-    export *
-}
-EOF
+    # The runtime is compiled for macOS 11 (rive_build_config.lua).
+    link_dylib "$fw/Versions/A/$FRAMEWORK_NAME" macosx \
+        -mmacosx-version-min=11.0 \
+        "@rpath/$FRAMEWORK_NAME.framework/Versions/A/$FRAMEWORK_NAME" \
+        "$MACOS_DIR" "$fw.dSYM"
+    write_info_plist "$fw/Versions/A/Resources/Info.plist" ""
+    cp "$PACKAGE_DIR/macos/Resources/PrivacyInfo.xcprivacy" "$fw/Versions/A/Resources/"
+    ln -s A "$fw/Versions/Current"
+    ln -s "Versions/Current/$FRAMEWORK_NAME" "$fw/$FRAMEWORK_NAME"
+    ln -s Versions/Current/Resources "$fw/Resources"
 
     # Create XCFramework
     local XCFRAMEWORK_PATH="$MACOS_OUTPUT_DIR/${FRAMEWORK_NAME}_macos.xcframework"
@@ -270,8 +267,8 @@ EOF
 
     echo "Creating XCFramework..."
     xcodebuild -create-xcframework \
-        -library "$TEMP_DIR/lib/lib${FRAMEWORK_NAME}.a" \
-        -headers "$TEMP_DIR/headers" \
+        -framework "$fw" \
+        -debug-symbols "$fw.dSYM" \
         -output "$XCFRAMEWORK_PATH"
 
     # Cleanup

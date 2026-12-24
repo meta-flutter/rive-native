@@ -10,6 +10,7 @@ import 'package:rive_native/src/rive_native_web.dart';
 // import 'package:rive_native/src/rive_audio_wasm.dart';
 // import 'package:rive_native/src/rive_text_wasm_version.dart';
 import 'package:rive_native/utilities.dart';
+import 'package:web/web.dart' as web;
 
 late js.JSFunction _makeFont;
 late js.JSFunction _fontAxis;
@@ -33,6 +34,16 @@ late js.JSFunction _disableFallbackFonts;
 late js.JSFunction _enableFallbackFonts;
 late js.JSFunction _convertStringToNumber;
 late js.JSFunction _convertIntToNumber;
+// Null when the wasm module predates it.
+js.JSFunction? _formatTemplateNumber;
+// Null when the wasm module predates languages.
+js.JSFunction? _internLanguage;
+js.JSFunction? _setSystemLanguages;
+js.JSFunction? _setFallbackFontLanguages;
+// Null when the wasm module predates ink trim.
+js.JSFunction? _fontGlyphInkExtents;
+// Null when the wasm module predates text decorations.
+js.JSFunction? _fontDecorationMetrics;
 late js.JSFunction _fontHasColorGlyphs;
 late js.JSFunction _fontIsColorGlyph;
 late js.JSFunction _getColorGlyphLayers;
@@ -64,6 +75,14 @@ class TextEngine {
     _enableFallbackFonts = module['enableFallbackFonts'] as js.JSFunction;
     _convertStringToNumber = module['convertStringToNumber'] as js.JSFunction;
     _convertIntToNumber = module['convertIntToNumber'] as js.JSFunction;
+    _formatTemplateNumber = module['formatTemplateNumber'] as js.JSFunction?;
+    _internLanguage = module['internLanguage'] as js.JSFunction?;
+    _fontGlyphInkExtents = module['fontGlyphInkExtents'] as js.JSFunction?;
+    _fontDecorationMetrics =
+        module['fontDecorationMetrics'] as js.JSFunction?;
+    _setSystemLanguages = module['setSystemLanguages'] as js.JSFunction?;
+    _setFallbackFontLanguages =
+        module['setFallbackFontLanguages'] as js.JSFunction?;
     _fontHasColorGlyphs = module['fontHasColorGlyphs'] as js.JSFunction;
     _fontIsColorGlyph = module['fontIsColorGlyph'] as js.JSFunction;
     _getColorGlyphLayers = module['getColorGlyphLayers'] as js.JSFunction;
@@ -275,15 +294,18 @@ class TextShapeResultWasm extends TextShapeResult {
   BreakLinesResult breakLines(
     double width,
     TextAlign alignment,
-    TextWrap wrap,
-  ) {
-    var result = _breakLines.callAsFunction(
+    TextWrap wrap, [
+    TextWordBreak wordBreak = TextWordBreak.breakWord,
+  ]) {
+    // callAsFunction tops out at four arguments, so go through call().
+    var result = _breakLines.callMethodVarArgs('call'.toJS, [
       null,
       shapeResultPtr.toJS,
       width.toJS,
       alignment.index.toJS,
       wrap.index.toJS,
-    ) as js.JSObject;
+      wordBreak.index.toJS,
+    ]) as js.JSObject;
 
     var rawResult = (result['rawResult'] as js.JSNumber).toDartInt;
 
@@ -438,6 +460,9 @@ class GlyphRunWasm extends GlyphRun {
   final int level;
 
   @override
+  final int language;
+
+  @override
   TextDirection get direction =>
       level & 1 == 1 ? TextDirection.rtl : TextDirection.ltr;
 
@@ -467,7 +492,8 @@ class GlyphRunWasm extends GlyphRun {
         xPositions = byteData.readFloat32List(40),
         offsets = byteData.readVec2DList(48),
         styleId = byteData.getUint16(64, Endian.little),
-        level = byteData.getUint8(66);
+        level = byteData.getUint8(66),
+        language = byteData.getUint8(67);
 
   @override
   int get glyphCount => glyphs.length;
@@ -515,6 +541,20 @@ class FontWasm extends Font {
   }
 
   @override
+  GlyphInkExtents? extractGlyphInkExtents(int glyphId) {
+    final extentsFn = _fontGlyphInkExtents;
+    if (extentsFn == null) {
+      return null;
+    }
+    final array = (extentsFn.callAsFunction(null, fontPtr.toJS, glyphId.toJS)
+            as js.JSArray)
+        .toDart;
+    final top = (array[0] as js.JSNumber).toDartDouble;
+    final bottom = (array[1] as js.JSNumber).toDartDouble;
+    return top < bottom ? (top: top, bottom: bottom) : null;
+  }
+
+  @override
   RawPath extractGlyphPath(int glyphId) {
     var object = _makeGlyphPath.callAsFunction(null, fontPtr.toJS, glyphId.toJS)
         as js.JSObject;
@@ -553,7 +593,7 @@ class FontWasm extends Font {
       writer.writeUint32(0); // script (unknown at this point)
       writer.writeUint16(run.styleId);
       writer.writeUint8(0); // dir (unknown at this point)
-      writer.writeUint8(0); // padding to word align struct
+      writer.writeUint8(run.language);
     }
 
     var result = _shapeText.callAsFunction(
@@ -660,6 +700,35 @@ class FontWasm extends Font {
   double get xHeight =>
       (_fontXHeight.callAsFunction(null, fontPtr.toJS) as js.JSNumber)
           .toDartDouble;
+
+  TextDecorationMetrics? _decorationMetrics;
+  @override
+  TextDecorationMetrics get decorationMetrics =>
+      _decorationMetrics ??= _readDecorationMetrics();
+
+  TextDecorationMetrics _readDecorationMetrics() {
+    final metricsFn = _fontDecorationMetrics;
+    if (metricsFn == null) {
+      // A wasm module that predates decorations: the runtime's own fallbacks
+      // (HarfBuzz's 1/18 em, strikeout centered on half the x-height).
+      const thickness = 1 / 18;
+      return (
+        underlinePosition: thickness,
+        underlineThickness: thickness,
+        strikeoutPosition: xHeight / 2 - thickness / 2,
+        strikeoutThickness: thickness,
+      );
+    }
+    final array =
+        (metricsFn.callAsFunction(null, fontPtr.toJS) as js.JSArray).toDart;
+    double at(int index) => (array[index] as js.JSNumber).toDartDouble;
+    return (
+      underlinePosition: at(0),
+      underlineThickness: at(1),
+      strikeoutPosition: at(2),
+      strikeoutThickness: at(3),
+    );
+  }
 
   @override
   bool get hasColorGlyphs =>
@@ -920,6 +989,9 @@ Font? decodeFont(Uint8List bytes) {
   return StrongFontWasm(ptr);
 }
 
+/// No filesystem on web; callers fall back to [decodeFont].
+Font? decodeFontFile(String path) => null;
+
 void initFont() {}
 
 void setFallbackFonts(List<Font> fonts) {
@@ -938,6 +1010,44 @@ void disableFallbackFonts() {
   _disableFallbackFonts.callAsFunction(null);
 }
 
+int internTextLanguage(String tag) {
+  final intern = _internLanguage;
+  if (intern == null) {
+    return 0;
+  }
+  return (intern.callAsFunction(null, tag.toJS) as js.JSNumber).toDartInt;
+}
+
+void setSystemTextLanguages(List<String> languages) {
+  _setSystemLanguages?.callAsFunction(
+    null,
+    languages.map((language) => language.toJS).toList(growable: false).toJS,
+  );
+}
+
+/// Calls [apply] with the browser's preferred languages, now and whenever
+/// they change, until the returned function is called. Reads the browser
+/// directly: RiveNative.init can run before any Flutter binding exists here,
+/// and must not make one (a test's own binding comes later).
+void Function() followPlatformLanguages(
+    void Function(List<String> languages) apply) {
+  void update() => apply([
+        for (final language in web.window.navigator.languages.toDart)
+          language.toDart,
+      ]);
+  final listener = ((web.Event _) => update()).toJS;
+  web.window.addEventListener('languagechange', listener);
+  update();
+  return () => web.window.removeEventListener('languagechange', listener);
+}
+
+void setFallbackFontLanguages(List<int> languages) {
+  _setFallbackFontLanguages?.callAsFunction(
+    null,
+    Uint8List.fromList(languages).toJS,
+  );
+}
+
 void enableFallbackFonts() {
   _enableFallbackFonts.callAsFunction(null);
 }
@@ -954,6 +1064,23 @@ class TextHelperWeb extends TextHelper {
   double convertIntToNumber(int value) =>
       (_convertIntToNumber.callAsFunction(null, value.toJS) as js.JSNumber)
           .toDartDouble;
+
+  @override
+  String? formatTemplateNumber(double value, String spec) {
+    final format = _formatTemplateNumber;
+    if (format == null) {
+      return null;
+    }
+    return RiveWasm.toNativeString(spec, (specPointer) {
+      final pointer = (format.callAsFunction(null, value.toJS, specPointer)
+              as js.JSNumber)
+          .toDartInt;
+      if (pointer == 0) {
+        return null;
+      }
+      return RiveWasm.toDartString(pointer, deleteNative: true);
+    });
+  }
 }
 
 TextHelper initTextHelper() {

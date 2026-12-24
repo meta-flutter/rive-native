@@ -2,6 +2,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:rive_native/platform.dart' as rive;
 
@@ -102,8 +103,37 @@ $cyan$bold    https://rive.app/docs/runtimes/flutter/rive-native#troubleshooting
         _printTestFailedMessage('librive_native_plugin.so', 'linux');
         rethrow;
       }
+    } else if (Platform.isIOS || Platform.isMacOS) {
+      return _openAppleDynamicLibrary();
     }
     return DynamicLibrary.process();
+  }
+
+  /// Opens the image the app loaded Rive from, found by address, so lookups
+  /// only see its exports: a process lookup takes the first image that
+  /// defines a name like `init`.
+  static DynamicLibrary _openAppleDynamicLibrary() {
+    final process = DynamicLibrary.process();
+    final Pointer<Void> loadRiveFile;
+    try {
+      loadRiveFile = process.lookup<Void>('loadRiveFile');
+      // ignore: avoid_catching_errors
+    } on ArgumentError catch (_) {
+      // Not in the process: the first lookup reports it.
+      return process;
+    }
+    final dladdr = process.lookupFunction<
+        Int32 Function(Pointer<Void>, Pointer<_DlInfo>),
+        int Function(Pointer<Void>, Pointer<_DlInfo>)>('dladdr');
+    final info = calloc<_DlInfo>();
+    try {
+      if (dladdr(loadRiveFile, info) == 0) {
+        return process;
+      }
+      return DynamicLibrary.open(info.ref.fileName.toDartString());
+    } finally {
+      calloc.free(info);
+    }
   }
 
   static DynamicLibrary _openAndroidDynamicLibraryWithFallback() {
@@ -123,4 +153,12 @@ $cyan$bold    https://rive.app/docs/runtimes/flutter/rive-native#troubleshooting
       return DynamicLibrary.open('/data/data/$appId/lib/librive_native.so');
     }
   }
+}
+
+/// `Dl_info` from `<dlfcn.h>`.
+final class _DlInfo extends Struct {
+  external Pointer<Utf8> fileName;
+  external Pointer<Void> fileBase;
+  external Pointer<Utf8> symbolName;
+  external Pointer<Void> symbolAddress;
 }

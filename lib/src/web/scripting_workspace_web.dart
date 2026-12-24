@@ -19,6 +19,7 @@ late js.JSFunction _scriptingWorkspaceRequestAutocomplete;
 late js.JSFunction _scriptingWorkspaceRequestAutocompleteWGSL;
 late js.JSFunction _scriptingWorkspaceRequestGetDefinition;
 late js.JSFunction _scriptingWorkspaceHighlightRow;
+late js.JSFunction _scriptingWorkspaceFormatParseData;
 late js.JSFunction _scriptingWorkspaceResponse;
 late js.JSFunction _setScriptSource;
 late js.JSFunction _removeScriptSource;
@@ -28,15 +29,25 @@ late js.JSFunction _requestDiffSourceLine;
 late js.JSFunction _checkScriptsWithRequires;
 late js.JSFunction _setSystemGeneratedSource;
 late js.JSFunction _scriptingWorkspaceFormat;
+late js.JSFunction _scriptingWorkspaceCompileWGSL;
 late js.JSFunction _scriptingWorkspaceCompile;
 late js.JSFunction _scriptingWorkspaceCheckNeedsRecompile;
 late js.JSFunction _scriptingWorkspaceFindInFiles;
 late js.JSFunction _nativeFontBytes;
 late js.JSFunction _freeNativeFont;
 late js.JSFunction _scriptingWorkspaceRequestVM;
+late js.JSFunction _scriptingWorkspaceRequestCompileWasmAs;
+js.JSFunction? _scriptingWorkspaceRequestCompileWasmAsExcluding;
+late js.JSFunction _scriptingWorkspaceSetRascStdDir;
+late js.JSFunction _scriptingWorkspaceSetBundledRascStd;
+late js.JSFunction _scriptingWorkspaceSetAsBakeOptions;
+late js.JSFunction _scriptingWorkspaceRequestTranslateToAs;
 late js.JSFunction _setScriptSourceWithType;
+late js.JSFunction _setDocumentSource;
 late js.JSFunction _setScriptSourceScoped;
 late js.JSFunction _setScriptScope;
+late js.JSFunction _setLibraryScriptMode;
+late js.JSFunction _setUnitScriptMode;
 late js.JSFunction _setLibraryImport;
 late js.JSFunction _removeLibraryImport;
 late js.JSFunction _setLibraryCanonicalName;
@@ -92,10 +103,16 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
         module['scriptingWorkspaceRequestGetDefinition'] as js.JSFunction;
     _setScriptSourceWithType =
         module['scriptingWorkspaceSetScriptSourceWithType'] as js.JSFunction;
+    _setDocumentSource =
+        module['scriptingWorkspaceSetDocumentSource'] as js.JSFunction;
     _setScriptSourceScoped =
         module['scriptingWorkspaceSetScriptSourceScoped'] as js.JSFunction;
     _setScriptScope =
         module['scriptingWorkspaceSetScriptScope'] as js.JSFunction;
+    _setLibraryScriptMode =
+        module['scriptingWorkspaceSetLibraryScriptMode'] as js.JSFunction;
+    _setUnitScriptMode =
+        module['scriptingWorkspaceSetUnitScriptMode'] as js.JSFunction;
     _setLibraryImport =
         module['scriptingWorkspaceSetLibraryImport'] as js.JSFunction;
     _removeLibraryImport =
@@ -112,6 +129,8 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
         module['_scriptingWorkspaceBuiltinDefinition'] as js.JSFunction;
     _scriptingWorkspaceHighlightRow =
         module['scriptingWorkspaceHighlightRow'] as js.JSFunction;
+    _scriptingWorkspaceFormatParseData =
+        module['scriptingWorkspaceFormatParseData'] as js.JSFunction;
     _scriptingWorkspaceResponse =
         module['scriptingWorkspaceResponse'] as js.JSFunction;
     _setScriptSource =
@@ -130,6 +149,8 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
         module['scriptingWorkspaceSetSystemGeneratedSource'] as js.JSFunction;
     _scriptingWorkspaceFormat =
         module['scriptingWorkspaceFormat'] as js.JSFunction;
+    _scriptingWorkspaceCompileWGSL =
+        module['scriptingWorkspaceCompileWGSL'] as js.JSFunction;
     _scriptingWorkspaceCompile =
         module['scriptingWorkspaceCompile'] as js.JSFunction;
     _scriptingWorkspaceCheckNeedsRecompile =
@@ -138,6 +159,19 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
         module['_scriptingWorkspaceFindInFiles'] as js.JSFunction;
     _scriptingWorkspaceRequestVM =
         module['scriptingWorkspaceRequestVM'] as js.JSFunction;
+    _scriptingWorkspaceRequestCompileWasmAs =
+        module['scriptingWorkspaceRequestCompileWasmAs'] as js.JSFunction;
+    _scriptingWorkspaceRequestCompileWasmAsExcluding =
+        module['scriptingWorkspaceRequestCompileWasmAsExcluding']
+            as js.JSFunction?;
+    _scriptingWorkspaceSetRascStdDir =
+        module['scriptingWorkspaceSetRascStdDir'] as js.JSFunction;
+    _scriptingWorkspaceSetBundledRascStd =
+        module['scriptingWorkspaceSetBundledRascStd'] as js.JSFunction;
+    _scriptingWorkspaceSetAsBakeOptions =
+        module['scriptingWorkspaceSetAsBakeOptions'] as js.JSFunction;
+    _scriptingWorkspaceRequestTranslateToAs =
+        module['scriptingWorkspaceRequestTranslateToAs'] as js.JSFunction;
     _nativeFontBytes = module['nativeFontBytes'] as js.JSFunction;
     _freeNativeFont = module['_freeNativeFont'] as js.JSFunction;
     _scriptingWorkspaceSetOreContext =
@@ -152,13 +186,19 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
   );
   int _nativePtr = 0;
 
-  ScriptingWorkspaceWasm({bool canvasEnabled = false}) {
+  ScriptingWorkspaceWasm({
+    bool canvasEnabled = false,
+    bool netEnabled = false,
+  }) {
     _nativePtr =
         (_makeScriptingWorkspace.callAsFunction(
-          null,
-          workReadyCallback.toJS,
-          canvasEnabled.toJS,
-        ) as js.JSNumber).toDartInt;
+                  null,
+                  workReadyCallback.toJS,
+                  canvasEnabled.toJS,
+                  netEnabled.toJS,
+                )
+                as js.JSNumber)
+            .toDartInt;
     _finalizer.attach(this, _nativePtr, detach: this);
   }
 
@@ -246,6 +286,19 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
   }
 
   @override
+  Future<WgslCompileResult> compileWGSL(String source) {
+    final workId =
+        (_scriptingWorkspaceCompileWGSL.callAsFunction(
+                  null,
+                  _nativePtr.toJS,
+                  source.toJS,
+                )
+                as js.JSNumber)
+            .toDartInt;
+    return registerCompleter(workId);
+  }
+
+  @override
   Future<FormatResult> format(String scriptName) {
     final workId =
         (_scriptingWorkspaceFormat.callAsFunction(
@@ -305,6 +358,24 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
             )
             as js.JSUint32Array;
     return result.toDart;
+  }
+
+  @override
+  Uint8List? formatParseData(String docId) {
+    // Embind value_array: [count, wasm pointer].
+    final result =
+        _scriptingWorkspaceFormatParseData.callAsFunction(
+              null,
+              _nativePtr.toJS,
+              docId.toJS,
+            )
+            as js.JSArray;
+    final count = (result.toDart[0] as js.JSNumber).toDartInt;
+    final pointer = (result.toDart[1] as js.JSNumber).toDartInt;
+    if (pointer == 0) {
+      return null;
+    }
+    return Uint8List.fromList(RiveWasm.heap(pointer, count));
   }
 
   @override
@@ -381,6 +452,26 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
   }
 
   @override
+  void setLibraryScriptMode(int libraryId, LibraryScriptMode mode) {
+    _setLibraryScriptMode.callAsFunctionEx(
+      null,
+      _nativePtr.toJS,
+      libraryId.toJS,
+      mode.index.toJS,
+    );
+  }
+
+  @override
+  void setUnitScriptMode(String prefix, LibraryScriptMode mode) {
+    _setUnitScriptMode.callAsFunctionEx(
+      null,
+      _nativePtr.toJS,
+      prefix.toJS,
+      mode.index.toJS,
+    );
+  }
+
+  @override
   void setLibraryImport(
     int callerLibraryId,
     int callerLibraryVersionId,
@@ -435,11 +526,7 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
       return '';
     }
     final workId =
-        (_rewriteRequires.callAsFunctionEx(
-                  null,
-                  _nativePtr.toJS,
-                  scriptId.toJS,
-                )
+        (_rewriteRequires.callAsFunctionEx(null, _nativePtr.toJS, scriptId.toJS)
                 as js.JSNumber)
             .toDartInt;
     return registerCompleter(workId);
@@ -460,6 +547,36 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
                   scriptName.toJS,
                   source.toJS,
                   3.toJS,
+                  highlight.toJS,
+                )
+                as js.JSNumber)
+            .toDartInt;
+    if (!highlight) {
+      unawaited(registerCompleter(workId));
+      return HighlightResult(HighlightResultType.unknown);
+    }
+
+    return registerCompleter(workId);
+  }
+
+  @override
+  Future<HighlightResult> setDocumentSource(
+    String scriptId,
+    String scriptName,
+    String source, {
+    required String formatScriptId,
+    required String formatExtension,
+    bool highlight = false,
+  }) async {
+    final workId =
+        (_setDocumentSource.callAsFunctionEx(
+                  null,
+                  _nativePtr.toJS,
+                  scriptId.toJS,
+                  scriptName.toJS,
+                  source.toJS,
+                  formatScriptId.toJS,
+                  formatExtension.toJS,
                   highlight.toJS,
                 )
                 as js.JSNumber)
@@ -569,6 +686,109 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
   }
 
   @override
+  Future<WasmModuleResult?> requestCompileWasmAs({
+    WasmSimd simd = WasmSimd.on,
+    bool forExport = false,
+    bool debugProbes = false,
+    bool fuel = false,
+    bool editTime = false,
+    List<int> excludedLibraries = const [],
+  }) {
+    final excluding = _scriptingWorkspaceRequestCompileWasmAsExcluding;
+    final workId =
+        ((excludedLibraries.isEmpty || excluding == null
+                    ? _scriptingWorkspaceRequestCompileWasmAs
+                          .callMethodVarArgs('call'.toJS, [
+                            null,
+                            _nativePtr.toJS,
+                            simd.index.toJS,
+                            forExport.toJS,
+                            debugProbes.toJS,
+                            fuel.toJS,
+                            editTime.toJS,
+                          ])
+                    : excluding.callMethodVarArgs('call'.toJS, [
+                        null,
+                        _nativePtr.toJS,
+                        simd.index.toJS,
+                        forExport.toJS,
+                        debugProbes.toJS,
+                        fuel.toJS,
+                        editTime.toJS,
+                        excludedLibraries.join(',').toJS,
+                      ]))
+                as js.JSNumber)
+            .toDartInt;
+    return registerCompleter(workId);
+  }
+
+  @override
+  void setRascStdDir(String dir) {
+    _scriptingWorkspaceSetRascStdDir.callAsFunction(
+      null,
+      _nativePtr.toJS,
+      dir.toJS,
+    );
+  }
+
+  @override
+  void setAsBakeOptions({WasmSimd simd = WasmSimd.on}) {
+    _scriptingWorkspaceSetAsBakeOptions.callAsFunction(
+      null,
+      _nativePtr.toJS,
+      simd.index.toJS,
+    );
+  }
+
+  @override
+  bool setBundledRascStd() =>
+      (_scriptingWorkspaceSetBundledRascStd.callAsFunction(
+                null,
+                _nativePtr.toJS,
+              )
+              as js.JSBoolean)
+          .toDart;
+
+  @override
+  Future<AsTranslation?> requestTranslateToAs(String scriptId) {
+    final workId =
+        (_scriptingWorkspaceRequestTranslateToAs.callAsFunction(
+                  null,
+                  _nativePtr.toJS,
+                  scriptId.toJS,
+                )
+                as js.JSNumber)
+            .toDartInt;
+    return registerCompleter(workId);
+  }
+
+  @override
+  Future<HighlightResult> setAnimaScriptSource(
+    String scriptId,
+    String scriptName,
+    String source, {
+    bool highlight = false,
+  }) async {
+    final workId =
+        (_setScriptSourceWithType.callAsFunctionEx(
+                  null,
+                  _nativePtr.toJS,
+                  scriptId.toJS,
+                  scriptName.toJS,
+                  source.toJS,
+                  5.toJS,
+                  highlight.toJS,
+                )
+                as js.JSNumber)
+            .toDartInt;
+    if (!highlight) {
+      unawaited(registerCompleter(workId));
+      return HighlightResult(HighlightResultType.unknown);
+    }
+    return registerCompleter(workId);
+  }
+
+  @override
   Future<bool> checkNeedsRecompile(String scriptId) {
     final workId =
         (_scriptingWorkspaceCheckNeedsRecompile.callAsFunction(
@@ -673,8 +893,13 @@ class ScriptingWorkspaceWasm extends ScriptingWorkspace {
   }
 }
 
-ScriptingWorkspace makeScriptingWorkspace({bool canvasEnabled = false}) =>
-    ScriptingWorkspaceWasm(canvasEnabled: canvasEnabled);
+ScriptingWorkspace makeScriptingWorkspace({
+  bool canvasEnabled = false,
+  bool netEnabled = false,
+}) => ScriptingWorkspaceWasm(
+  canvasEnabled: canvasEnabled,
+  netEnabled: netEnabled,
+);
 
 /// On web, GPU scripting is now configured via [configureGPUFromRenderTextureImpl]
 /// which extracts context pointers directly from the RenderTexture. This legacy

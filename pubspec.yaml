@@ -1,5 +1,5 @@
 name: rive_native
-version: 0.1.11
+version: 0.2.0
 homepage: https://rive.app
 description: Rive's native runtime and renderer for Flutter.
 topics:
@@ -10,8 +10,8 @@ topics:
   - games
 
 environment:
-  sdk: ">=3.6.0 <4.0.0"
-  flutter: ">=3.28.0"
+  sdk: ">=3.8.0 <4.0.0"
+  flutter: ">=3.32.0"
 
 dependencies:
   ffi: ^2.1.2
@@ -27,6 +27,8 @@ dependencies:
   args: ^2.5.0
   path: ^1.9.0
   http: ">=0.13.3 <2.0.0"
+  # Used by bin/setup.dart to extract the downloaded library archives.
+  archive: ">=3.6.1 <5.0.0"
 
 dev_dependencies:
   flutter_lints: ^5.0.0

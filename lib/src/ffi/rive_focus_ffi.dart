@@ -48,6 +48,30 @@ final Pointer<Void> Function(
             )>>('makeFocusNode')
     .asFunction();
 
+final void Function(
+  Pointer<Void> node,
+  DartKeyInputCallbackPointer captureKeyInput,
+) _focusNodeSetCaptureKeyInput = nativeLib
+    .lookup<
+        NativeFunction<
+            Void Function(
+              Pointer<Void>,
+              DartKeyInputCallbackPointer,
+            )>>('focusNodeSetCaptureKeyInput')
+    .asFunction();
+
+final void Function(
+  Pointer<Void> node,
+  DartTextInputCallbackPointer captureTextInput,
+) _focusNodeSetCaptureTextInput = nativeLib
+    .lookup<
+        NativeFunction<
+            Void Function(
+              Pointer<Void>,
+              DartTextInputCallbackPointer,
+            )>>('focusNodeSetCaptureTextInput')
+    .asFunction();
+
 final Pointer<NativeFunction<Void Function(Pointer<Void>)>>
     _disposeFocusNodeNative =
     nativeLib.lookup<NativeFunction<Void Function(Pointer<Void>)>>(
@@ -164,6 +188,27 @@ final void Function(Pointer<Void> node) _focusNodeClearWorldBounds = nativeLib
     )
     .asFunction();
 
+// Edit-time only (WITH_RIVE_TOOLS), so null with a runtime library, where
+// the position calls do nothing, as on web.
+final void Function(Pointer<Void> node, double x, double y)?
+    _focusNodeSetWorldPosition =
+    nativeLib.providesSymbol('focusNodeSetWorldPosition')
+        ? nativeLib
+            .lookup<NativeFunction<Void Function(Pointer<Void>, Float, Float)>>(
+              'focusNodeSetWorldPosition',
+            )
+            .asFunction()
+        : null;
+
+final void Function(Pointer<Void> node)? _focusNodeClearWorldPosition =
+    nativeLib.providesSymbol('focusNodeClearWorldPosition')
+        ? nativeLib
+            .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+              'focusNodeClearWorldPosition',
+            )
+            .asFunction()
+        : null;
+
 // =============================================================================
 // FocusManager FFI bindings
 // =============================================================================
@@ -229,9 +274,57 @@ final bool Function(Pointer<Void> manager, Pointer<Void> artboard)
         .asFunction();
 
 final void Function(Pointer<Void> manager, Pointer<Void> node)
+    _focusManagerRequestFocus = nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>>(
+          'focusManagerRequestFocus',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> manager) _focusManagerRequestClearFocus =
+    nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+          'focusManagerRequestClearFocus',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> manager, int traversalKind)
+    _focusManagerRequestTraversal = nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Uint32)>>(
+          'focusManagerRequestTraversal',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> manager)
+    _focusManagerProcessAllPendingFocusRequests = nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+          'focusManagerProcessAllPendingFocusRequests',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> manager)
+    _focusManagerFinishAllPendingFocusRequests = nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+          'focusManagerFinishAllPendingFocusRequests',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> manager, Pointer<Void> node)
     _focusManagerSetFocus = nativeLib
         .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>>(
           'focusManagerSetFocus',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> manager) _focusManagerPressBegan = nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+      'focusManagerPressBegan',
+    )
+    .asFunction();
+
+final void Function(Pointer<Void> manager, double x, double y)
+    _focusManagerPressEnded = nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Float, Float)>>(
+          'focusManagerPressEnded',
         )
         .asFunction();
 
@@ -360,6 +453,20 @@ final bool Function(Pointer<Void> manager, Pointer<Utf8> text)
         )
         .asFunction();
 
+final Pointer<Utf8> Function(Pointer<Void> manager)
+    _focusManagerSelectedText = nativeLib
+        .lookup<NativeFunction<Pointer<Utf8> Function(Pointer<Void>)>>(
+          'focusManagerSelectedText',
+        )
+        .asFunction();
+
+final bool Function(Pointer<Void> manager)
+    _focusManagerPrimaryFocusAcceptsText = nativeLib
+        .lookup<NativeFunction<Bool Function(Pointer<Void>)>>(
+          'focusManagerPrimaryFocusAcceptsText',
+        )
+        .asFunction();
+
 // FocusManager - focus changed callback
 typedef _FocusChangedCallbackNative = Void Function();
 typedef _FocusChangedCallbackPointer
@@ -426,6 +533,19 @@ final class FocusNodeFFI implements focus.FocusNode, Finalizable {
         false;
   }
 
+  static bool _onCaptureKeyInputTrampoline(
+    Pointer<Void> nodePtr,
+    int key,
+    int modifiers,
+    bool isPressed,
+    bool isRepeat,
+  ) {
+    final node = _callbackLookup[nodePtr.address]?.target;
+    return node?._onCaptureKeyInput
+            ?.call(key, modifiers, isPressed, isRepeat) ??
+        false;
+  }
+
   static bool _onTextInputTrampoline(
     Pointer<Void> nodePtr,
     Pointer<Utf8> textPtr,
@@ -434,6 +554,15 @@ final class FocusNodeFFI implements focus.FocusNode, Finalizable {
     if (node?._onTextInput == null) return false;
     final text = textPtr.toDartString();
     return node!._onTextInput!(text);
+  }
+
+  static bool _onCaptureTextInputTrampoline(
+    Pointer<Void> nodePtr,
+    Pointer<Utf8> textPtr,
+  ) {
+    final node = _callbackLookup[nodePtr.address]?.target;
+    if (node?._onCaptureTextInput == null) return false;
+    return node!._onCaptureTextInput!(textPtr.toDartString());
   }
 
   static void _onFocusedTrampoline(Pointer<Void> nodePtr) {
@@ -448,7 +577,9 @@ final class FocusNodeFFI implements focus.FocusNode, Finalizable {
 
   // Static native function pointers (initialized once)
   static DartKeyInputCallbackPointer? _keyInputCallbackPtr;
+  static DartKeyInputCallbackPointer? _captureKeyInputCallbackPtr;
   static DartTextInputCallbackPointer? _textInputCallbackPtr;
+  static DartTextInputCallbackPointer? _captureTextInputCallbackPtr;
   static DartFocusCallbackPointer? _focusedCallbackPtr;
   static DartFocusCallbackPointer? _blurredCallbackPtr;
 
@@ -471,7 +602,9 @@ final class FocusNodeFFI implements focus.FocusNode, Finalizable {
 
   // User-provided callbacks
   final focus.KeyInputCallback? _onKeyInput;
+  focus.KeyInputCallback? _onCaptureKeyInput;
   final focus.TextInputCallback? _onTextInput;
+  focus.TextInputCallback? _onCaptureTextInput;
   final focus.FocusCallback? _onFocused;
   final focus.FocusCallback? _onBlurred;
 
@@ -561,6 +694,45 @@ final class FocusNodeFFI implements focus.FocusNode, Finalizable {
   @override
   void clearWorldBounds() {
     _focusNodeClearWorldBounds(_pointer);
+  }
+
+  @override
+  void setWorldPosition(double x, double y) =>
+      _focusNodeSetWorldPosition?.call(_pointer, x, y);
+
+  @override
+  void clearWorldPosition() => _focusNodeClearWorldPosition?.call(_pointer);
+
+  @override
+  set onCaptureKeyInput(focus.KeyInputCallback? callback) {
+    if (_pointer == nullptr) {
+      return;
+    }
+    _onCaptureKeyInput = callback;
+    if (callback == null) {
+      _focusNodeSetCaptureKeyInput(_pointer, nullptr);
+      return;
+    }
+    _captureKeyInputCallbackPtr ??=
+        Pointer.fromFunction<_DartKeyInputCallbackNative>(
+            _onCaptureKeyInputTrampoline, false);
+    _focusNodeSetCaptureKeyInput(_pointer, _captureKeyInputCallbackPtr!);
+  }
+
+  @override
+  set onCaptureTextInput(focus.TextInputCallback? callback) {
+    if (_pointer == nullptr) {
+      return;
+    }
+    _onCaptureTextInput = callback;
+    if (callback == null) {
+      _focusNodeSetCaptureTextInput(_pointer, nullptr);
+      return;
+    }
+    _captureTextInputCallbackPtr ??=
+        Pointer.fromFunction<_DartTextInputCallbackNative>(
+            _onCaptureTextInputTrampoline, false);
+    _focusNodeSetCaptureTextInput(_pointer, _captureTextInputCallbackPtr!);
   }
 
   @override
@@ -674,6 +846,16 @@ final class FocusManagerFFI implements focus.FocusManager, Finalizable {
   }
 
   @override
+  void pressBegan() {
+    _focusManagerPressBegan(_pointer);
+  }
+
+  @override
+  void pressEnded(double x, double y) {
+    _focusManagerPressEnded(_pointer, x, y);
+  }
+
+  @override
   void clearFocus() {
     _focusManagerClearFocus(_pointer);
   }
@@ -781,6 +963,14 @@ final class FocusManagerFFI implements focus.FocusManager, Finalizable {
   }
 
   @override
+  String selectedText() =>
+      safeString(_focusManagerSelectedText(_pointer), deleteNative: true);
+
+  @override
+  bool primaryFocusAcceptsText() =>
+      _focusManagerPrimaryFocusAcceptsText(_pointer);
+
+  @override
   ({double minX, double minY, double maxX, double maxY})? primaryFocusBounds() {
     final minX = calloc<Float>();
     final minY = calloc<Float>();
@@ -829,6 +1019,35 @@ final class FocusManagerFFI implements focus.FocusManager, Finalizable {
       _pointer,
       Pointer<Void>.fromAddress(artboardPtr),
     );
+  }
+
+  @override
+  void requestFocus(focus.FocusNode node) {
+    final nodePointer = FocusManagerFFI._getPointer(node);
+    if (nodePointer == null) {
+      return;
+    }
+    _focusManagerRequestFocus(_pointer, nodePointer);
+  }
+
+  @override
+  void requestClearFocus() {
+    _focusManagerRequestClearFocus(_pointer);
+  }
+
+  @override
+  void requestTraversal(int traversalKind) {
+    _focusManagerRequestTraversal(_pointer, traversalKind);
+  }
+
+  @override
+  void processAllPendingFocusRequests() {
+    _focusManagerProcessAllPendingFocusRequests(_pointer);
+  }
+
+  @override
+  void finishAllPendingFocusRequests() {
+    _focusManagerFinishAllPendingFocusRequests(_pointer);
   }
 
   @override
@@ -884,6 +1103,16 @@ final class NativeFocusManagerWrapper implements focus.FocusManager {
   @override
   void setFocus(focus.FocusNode node) {
     _focusManagerSetFocus(_pointer, FocusManagerFFI._getPointer(node)!);
+  }
+
+  @override
+  void pressBegan() {
+    _focusManagerPressBegan(_pointer);
+  }
+
+  @override
+  void pressEnded(double x, double y) {
+    _focusManagerPressEnded(_pointer, x, y);
   }
 
   @override
@@ -979,6 +1208,14 @@ final class NativeFocusManagerWrapper implements focus.FocusManager {
   }
 
   @override
+  String selectedText() =>
+      safeString(_focusManagerSelectedText(_pointer), deleteNative: true);
+
+  @override
+  bool primaryFocusAcceptsText() =>
+      _focusManagerPrimaryFocusAcceptsText(_pointer);
+
+  @override
   ({double minX, double minY, double maxX, double maxY})? primaryFocusBounds() {
     final minX = calloc<Float>();
     final minY = calloc<Float>();
@@ -1027,6 +1264,35 @@ final class NativeFocusManagerWrapper implements focus.FocusManager {
       _pointer,
       Pointer<Void>.fromAddress(artboardPtr),
     );
+  }
+
+  @override
+  void requestFocus(focus.FocusNode node) {
+    final nodePointer = FocusManagerFFI._getPointer(node);
+    if (nodePointer == null) {
+      return;
+    }
+    _focusManagerRequestFocus(_pointer, nodePointer);
+  }
+
+  @override
+  void requestClearFocus() {
+    _focusManagerRequestClearFocus(_pointer);
+  }
+
+  @override
+  void requestTraversal(int traversalKind) {
+    _focusManagerRequestTraversal(_pointer, traversalKind);
+  }
+
+  @override
+  void processAllPendingFocusRequests() {
+    _focusManagerProcessAllPendingFocusRequests(_pointer);
+  }
+
+  @override
+  void finishAllPendingFocusRequests() {
+    _focusManagerFinishAllPendingFocusRequests(_pointer);
   }
 
   @override
@@ -1112,6 +1378,20 @@ class NativeFocusNodeWrapper implements focus.FocusNode {
   void clearWorldBounds() {
     _focusNodeClearWorldBounds(_pointer);
   }
+
+  @override
+  void setWorldPosition(double x, double y) =>
+      _focusNodeSetWorldPosition?.call(_pointer, x, y);
+
+  @override
+  void clearWorldPosition() => _focusNodeClearWorldPosition?.call(_pointer);
+
+  /// A native FocusData's node captures through its own listeners.
+  @override
+  set onCaptureKeyInput(focus.KeyInputCallback? callback) {}
+
+  @override
+  set onCaptureTextInput(focus.TextInputCallback? callback) {}
 
   @override
   void dispose() {

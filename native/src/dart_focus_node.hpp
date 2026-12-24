@@ -22,29 +22,57 @@ namespace rive_native
 class DartFocusNode : public rive::FocusNode
 {
 public:
-    // Create without callbacks (no Focusable)
-    DartFocusNode() = default;
+  // Create without callbacks (no Focusable)
+  DartFocusNode() = default;
 
-    // Create with Dart callbacks (creates internal DartFocusableHelper)
-    // Pass `this` as nodePtr so Dart can look up the FocusNode in a hashmap
-    DartFocusNode(DartKeyInputCallback keyInput,
-                  DartTextInputCallback textInput,
-                  DartFocusCallback focused,
-                  DartFocusCallback blurred)
+  // Create with Dart callbacks (creates internal DartFocusableHelper)
+  // Pass `this` as nodePtr so Dart can look up the FocusNode in a hashmap
+  DartFocusNode(
+      DartKeyInputCallback keyInput,
+      DartTextInputCallback textInput,
+      DartFocusCallback focused,
+      DartFocusCallback blurred)
+  {
+    if (keyInput || textInput || focused || blurred)
     {
-        if (keyInput || textInput || focused || blurred)
-        {
-            m_helper = std::make_unique<DartFocusableHelper>(this,
-                                                             keyInput,
-                                                             textInput,
-                                                             focused,
-                                                             blurred);
-            setFocusable(m_helper.get());
-        }
+      m_helper = std::make_unique<DartFocusableHelper>(
+          this,
+          keyInput,
+          textInput,
+          focused,
+          blurred);
+      setFocusable(m_helper.get());
     }
+  }
+
+  /// Takes part in the capture phase of key events through callback, or
+  /// stops when it is null. Only a node made with Dart callbacks has a
+  /// focusable to capture with.
+  void captureKeyInputCallback(DartKeyInputCallback callback)
+  {
+    if (m_helper == nullptr)
+    {
+      return;
+    }
+    m_helper->captureKeyInputCallback(callback);
+    // One flag covers both phases, so a text capture callback keeps it set.
+    capturesInput(m_helper->capturesInput());
+  }
+
+  /// Takes part in the capture phase of text input through callback, or
+  /// stops when it is null, as captureKeyInputCallback does for keys.
+  void captureTextInputCallback(DartTextInputCallback callback)
+  {
+    if (m_helper == nullptr)
+    {
+      return;
+    }
+    m_helper->captureTextInputCallback(callback);
+    capturesInput(m_helper->capturesInput());
+  }
 
 private:
-    std::unique_ptr<DartFocusableHelper> m_helper;
+  std::unique_ptr<DartFocusableHelper> m_helper;
 };
 
 } // namespace rive_native

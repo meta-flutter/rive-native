@@ -1,6 +1,13 @@
 Module["onRuntimeInitialized"] = function () {
+  // Always read the live buffer: under memory growth a cached heap view
+  // detaches, and atomics on a detached view throw.
+  function heapBuffer() {
+    return Module["wasmMemory"]["buffer"];
+  }
+
   const makeRenderer = Module["makeRenderer"];
   const cppDeleteRenderer = Module["deleteRenderer"];
+  const cppSetInkbleed = Module["rendererSetInkbleed"];
   let _offscreenGL = null;
   // Device capabilities from the first feature probe. Immutable for the
   // page's lifetime, so an offscreen rebuild after releaseOffscreenGL can
@@ -16,12 +23,38 @@ Module["onRuntimeInitialized"] = function () {
     return _liveGLContexts;
   };
 
-  function makeGLRenderer(canvas, enableMSAA = false) {
+  // Main-thread renderers made by makeGLRenderer, so a context loss report
+  // can say how many of them went at once.
+  const glRenderers = new Set();
+
+  // The GPU and driver behind WebGL, read once from the feature probe. A
+  // lost context cannot answer, and making one to ask would add to the very
+  // pressure a loss report is trying to describe.
+  let _gpuInfo = "";
+
+  // When the page was last hidden and last shown, in performance.now() time.
+  // Browsers reclaim contexts from background tabs and reset them across
+  // sleep, so a loss report needs both.
+  let _hiddenAt = -1;
+  let _shownAt = 0;
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") {
+        _hiddenAt = performance.now();
+      } else {
+        _shownAt = performance.now();
+      }
+    });
+  }
+
+  // A canvas that can inkbleed (shrinkbleed) is single sampled with its own
+  // depth and stencil, which inkbleed draws with; MSAA gives way to it.
+  function makeGLRenderer(canvas, enableMSAA = false, canInkbleed = false) {
     var contextAttributes = {
       "alpha": true,
-      "depth": enableMSAA,
-      "stencil": enableMSAA,
-      "antialias": enableMSAA,
+      "depth": enableMSAA || canInkbleed,
+      "stencil": enableMSAA || canInkbleed,
+      "antialias": enableMSAA && !canInkbleed,
       "premultipliedAlpha": true,
       "preserveDrawingBuffer": 1,
       "powerPreference": "high-performance",
@@ -39,13 +72,35 @@ Module["onRuntimeInitialized"] = function () {
 
     GL.makeContextCurrent(handle);
 
+    // RenderContextGLImpl::MakeContext can still fail on a context the
+    // browser handed out. Give the context straight back rather than keeping
+    // a slot of the page's budget for a renderer that does not exist. Safe to
+    // deleteContext here: C++ never saw this context, so nothing uploaded to
+    // it can outlive it.
+    var ptr = makeRenderer(canvas.width, canvas.height);
+    if (!ptr) {
+      var lose = gl.getExtension("WEBGL_lose_context");
+      if (lose) {
+        lose.loseContext();
+      }
+      if (GL.deleteContext) {
+        GL.deleteContext(handle);
+      }
+      return null;
+    }
+
     _liveGLContexts++;
-    return {
-      "_ptr": makeRenderer(canvas.width, canvas.height),
+    const renderer = {
+      "_ptr": ptr,
       _handle: handle,
       _canvas: canvas,
       _gl: gl,
+      _canInkbleed: canInkbleed,
+      _inkbleed: false,
+      _madeAt: performance.now(),
     };
+    glRenderers.add(renderer);
+    return renderer;
   }
 
   // Fully release a renderer made by makeGLRenderer: the C++ renderer (PLS +
@@ -55,9 +110,8 @@ Module["onRuntimeInitialized"] = function () {
   // no longer counts.
   //
   // Deliberately do NOT GL.deleteContext: objects uploaded to this context
-  // can outlive it (an image's GPU texture is torn down when its File is
-  // disposed, which may be after the render texture died), and that teardown
-  // re-binds the upload context by handle. A lost-but-registered context
+  // can outlive it, and their teardown re-binds the upload context by
+  // handle. A lost-but-registered context
   // makes those glDelete* calls safe no-ops, whereas an unregistered handle
   // nulls Emscripten's current context and the next GL call crashes with
   // "Cannot read properties of undefined (reading 'deleteTexture')" — the
@@ -76,6 +130,7 @@ Module["onRuntimeInitialized"] = function () {
     if (_activeRenderer === renderer) {
       _activeRenderer = null;
     }
+    glRenderers.delete(renderer);
     // Unconditional: the extension is universally implemented, and remains
     // queryable even on a lost context (it is the recovery extension) — a
     // null `lose` in practice means the context is already lost, i.e. its
@@ -98,7 +153,12 @@ Module["onRuntimeInitialized"] = function () {
     }
   };
 
-  Module["makeRenderer"] = function (canvas) {
+  // Null rather than a throw when the browser will not give out a context.
+  // Callers turn that into a blank widget and a warning: this runs inside
+  // frame callbacks and inside File.dispose, where a throw took down the
+  // app's own teardown rather than just the one widget that could not draw.
+  // canInkbleed makes the canvas one that can draw inkbleed (shrinkbleed).
+  Module["makeRenderer"] = function (canvas, canInkbleed) {
     if (!_offscreenGL) {
       function MakeOffscreenGL(enableMSAA) {
         const offscreenCanvas = document.createElement("canvas");
@@ -106,15 +166,24 @@ Module["onRuntimeInitialized"] = function () {
         offscreenCanvas.height = 1;
         _offscreenGL = makeGLRenderer(offscreenCanvas, enableMSAA);
         if (!_offscreenGL) {
-          throw new Error(
-            "Rive: failed to create a WebGL2 context. WebGL2 may be " +
-              "unavailable or disabled in this environment.",
-          );
+          return null;
         }
 
-        _offscreenGL._hasPixelLocalStorage = Boolean(
-          _offscreenGL._gl.getExtension("WEBGL_shader_pixel_local_storage"),
+        // Only use PLS on Apple silicon Macs, to match
+        // render_context_gl_impl.cpp.
+        const plsDebugInfo = _offscreenGL._gl.getExtension(
+          "WEBGL_debug_renderer_info",
         );
+        const isAppleSilicon =
+          !!plsDebugInfo &&
+          String(
+            _offscreenGL._gl.getParameter(plsDebugInfo.UNMASKED_RENDERER_WEBGL),
+          ).includes("ANGLE (Apple,");
+        _offscreenGL._hasPixelLocalStorage =
+          isAppleSilicon &&
+          Boolean(
+            _offscreenGL._gl.getExtension("WEBGL_shader_pixel_local_storage"),
+          );
 
         _offscreenGL._maxRTSize = Math.min(
           _offscreenGL._gl.getParameter(_offscreenGL._gl.MAX_RENDERBUFFER_SIZE),
@@ -135,6 +204,7 @@ Module["onRuntimeInitialized"] = function () {
           const renderer = _offscreenGL._gl.getParameter(
             webglDebugInfo.UNMASKED_RENDERER_WEBGL,
           );
+          _gpuInfo = vendor + " | " + renderer;
           if (
             vendor.includes("Google") &&
             renderer.includes("ANGLE Metal Renderer")
@@ -159,18 +229,31 @@ Module["onRuntimeInitialized"] = function () {
           _glCaps._enableAntialiasCanvas,
         );
         if (!_offscreenGL) {
-          throw new Error(
-            "Rive: failed to create a WebGL2 context. WebGL2 may be " +
-              "unavailable or disabled in this environment.",
+          console.warn(
+            "rive_native: WebGL2 is unavailable or disabled in this browser, " +
+              "so Rive content cannot render.",
           );
+          return null;
         }
         Object.assign(_offscreenGL, _glCaps);
       } else {
         _offscreenGL = MakeOffscreenGL(/*enableMSAA =*/ true);
+        if (!_offscreenGL) {
+          console.warn(
+            "rive_native: WebGL2 is unavailable or disabled in this browser, " +
+              "so Rive content cannot render.",
+          );
+          return null;
+        }
         if (!_offscreenGL._enableAntialiasCanvas) {
           // This browser prefers "antialias:false". Re-create the offscreen without MSAA.
           const msaaProbe = _offscreenGL;
           _offscreenGL = MakeOffscreenGL(/*enableMSAA =*/ false);
+          // Keep the MSAA one rather than ending up with none at all.
+          if (!_offscreenGL) {
+            _offscreenGL = msaaProbe;
+            return null;
+          }
           // Release the discarded probe (C++ renderer + WebGL context): an
           // idle context still occupies one of the browser's ~16 slots,
           // contributing to context-loss evictions elsewhere (including
@@ -187,12 +270,14 @@ Module["onRuntimeInitialized"] = function () {
     var renderer = makeGLRenderer(
       canvas,
       /*enableMSAA =*/ _offscreenGL._enableAntialiasCanvas,
+      /*canInkbleed =*/ !!canInkbleed,
     );
     if (!renderer) {
-      throw new Error(
-        "Rive: failed to create a WebGL2 context for a canvas — the " +
-          "browser's live WebGL context limit may be exhausted.",
+      console.warn(
+        "rive_native: the browser refused a WebGL2 context for a canvas; " +
+          "its live WebGL context limit is likely exhausted.",
       );
+      return null;
     }
     if (renderer) {
       // Extract the renderer-owned ore + PLS render context pointers.
@@ -212,24 +297,269 @@ Module["onRuntimeInitialized"] = function () {
     return renderer;
   };
 
+  const workerRenderers = new Set();
+
+  // A renderer still being created must not bind a session deleted meanwhile.
+  Module["forgetDeferredWorkerSession"] = function (sessionAddr) {
+    for (const renderer of workerRenderers) {
+      if (renderer._sessionAddr === sessionAddr) {
+        renderer._sessionAddr = 0;
+      }
+      if (renderer._boundSession === sessionAddr) {
+        renderer._boundSession = 0;
+      }
+    }
+  };
+
+  // Hand the canvas to the shared replay worker and create the GL renderer
+  // there. Null when the worker entries are absent so Dart falls back inline.
+  // canInkbleed makes the canvas one that can draw inkbleed (shrinkbleed).
+  Module["makeDeferredWorkerRenderer"] = function (
+    canvas,
+    sessionAddr,
+    canInkbleed,
+  ) {
+    if (!Module["_riveDeferredWorkerTid"]) {
+      return null;
+    }
+    // The OffscreenCanvas inherits this size, so size before transferring.
+    const w = (canvas.clientWidth * (window.devicePixelRatio || 1)) | 0 || 1;
+    const h = (canvas.clientHeight * (window.devicePixelRatio || 1)) | 0 || 1;
+    canvas.width = w;
+    canvas.height = h;
+    const oc = canvas.transferControlToOffscreen();
+    const tid = Module["_riveDeferredWorkerTid"](); // starts the worker
+    // The canvas post waits in resolveWorkerPtr until the worker listener is
+    // up, so nothing races the spawn.
+    const renderer = {
+      _ptr: 0,
+      _ptrSlot: 0,
+      // The session wanted, and the one the page last bound.
+      _sessionAddr: sessionAddr,
+      _boundSession: 0,
+      _canvas: canvas,
+      _oc: oc,
+      _tid: tid,
+      _w: w,
+      _h: h,
+      _deferredWorker: true,
+      _canInkbleed: !!canInkbleed,
+      _inkbleed: false,
+      _madeAt: performance.now(),
+    };
+    workerRenderers.add(renderer);
+    return renderer;
+  };
+
+  // The page binds a worker renderer, so only the recording thread touches
+  // its sessions. Always the latest wanted: an earlier one may be gone.
+  function syncWorkerSession(renderer) {
+    if (renderer._boundSession !== renderer._sessionAddr) {
+      Module["_riveDeferredWorkerRendererUseSession"](
+        renderer._ptr,
+        renderer._sessionAddr,
+      );
+      renderer._boundSession = renderer._sessionAddr;
+    }
+  }
+
+  // Posts the canvas with the create request once the worker is ready, both
+  // handled in one worker task. Returns 0 until the worker fills the slot.
+  function resolveWorkerPtr(renderer) {
+    if (renderer._ptr) {
+      return renderer._ptr;
+    }
+    if (!renderer._ptrSlot) {
+      if (!Module["_riveDeferredWorkerReady"]()) {
+        return 0;
+      }
+      const rec = PThread.pthreads[renderer._tid];
+      const w = rec && rec.worker ? rec.worker : rec;
+      if (!w) {
+        return 0;
+      }
+      const slot = Module["_malloc"](4);
+      Atomics.store(Module["heapViewU32"](slot, 1), 0, 0);
+      w.postMessage(
+        {
+          riveCanvas: 1,
+          id: renderer._canvas.id,
+          canvas: renderer._oc,
+          tid: renderer._tid,
+          w: renderer._w,
+          h: renderer._h,
+          slot: slot,
+          inkbleed: renderer._canInkbleed ? 1 : 0,
+        },
+        [renderer._oc],
+      );
+      renderer._ptrSlot = slot;
+      return 0;
+    }
+    const p = Atomics.load(Module["heapViewU32"](renderer._ptrSlot, 1), 0);
+    if (p === 0xffffffff) {
+      // The worker could not create the renderer; this is terminal.
+      renderer._workerFailed = true;
+      return 0;
+    }
+    if (p) {
+      renderer._ptr = p;
+      renderer._oreCtxPtr = Module["_rendererGetOreContext"](p);
+      renderer._renderCtxPtr = Module["_rendererGetGPURenderContext"](p);
+      syncWorkerSession(renderer);
+      // Asked for before the worker had made the renderer.
+      if (renderer._inkbleed) {
+        cppSetInkbleed(p, true);
+      }
+    }
+    return renderer._ptr || 0;
+  }
+
+  // False while the worker renderer is being created, recording then would
+  // pile paints into one illegal replayed frame. Also pumps the resolve along.
+  Module["deferredRendererReady"] = function (renderer) {
+    if (renderer._workerFailed) {
+      return -1; // terminal: creation failed, retrying cannot help
+    }
+    if (renderer._contextLost) {
+      return -2; // terminal: the browser took the worker's GL context
+    }
+    if (!renderer._deferredWorker) {
+      return 1;
+    }
+    const ptr = resolveWorkerPtr(renderer);
+    if (!ptr) {
+      return 0;
+    }
+    if (workerContextLost(renderer)) {
+      return -2;
+    }
+    return 1;
+  };
+
+  // The worker hears of a loss from the browser's webglcontextlost event, or
+  // at its first replay after it, so this turns true a moment late. Sticky,
+  // like the worker's own flag.
+  function workerContextLost(renderer) {
+    if (
+      !renderer._contextLost &&
+      renderer._ptr &&
+      Module["_riveDeferredWorkerRendererContextLost"](renderer._ptr)
+    ) {
+      renderer._contextLost = true;
+    }
+    return !!renderer._contextLost;
+  }
+
+  // What the page knows at the moment a renderer's context is found lost,
+  // for telling the causes apart: a full context budget (many live contexts,
+  // only an old one lost), a GPU reset (every context lost at once), a
+  // background tab or a sleep (hidden shortly before), a large canvas.
+  Module["describeContextLoss"] = function (renderer) {
+    const now = performance.now();
+    let mainLost = 0;
+    let olderMain = 0;
+    for (const other of glRenderers) {
+      const lost = other._gl.isContextLost();
+      if (lost) {
+        mainLost++;
+      }
+      // A context already lost is not one the browser could have evicted
+      // first, so it does not count as older.
+      if (!lost && other !== renderer && other._madeAt < renderer._madeAt) {
+        olderMain++;
+      }
+    }
+    let workerLost = 0;
+    let olderWorker = 0;
+    for (const other of workerRenderers) {
+      const lost = workerContextLost(other);
+      if (lost) {
+        workerLost++;
+      }
+      if (!lost && other !== renderer && other._madeAt < renderer._madeAt) {
+        olderWorker++;
+      }
+    }
+    const canvas = renderer._canvas;
+    return {
+      "thread": renderer._deferredWorker ? "worker" : "main",
+      "mainContexts": _liveGLContexts,
+      "mainContextsLost": mainLost,
+      "workerContexts": workerRenderers.size,
+      "workerContextsLost": workerLost,
+      // Contexts of ours made before this one. Zero means it was our oldest,
+      // which is the one a full budget evicts.
+      "olderContexts": olderMain + olderWorker,
+      "contextAgeMs": Math.round(now - renderer._madeAt),
+      "width": renderer._deferredWorker ? renderer._w : canvas.width,
+      "height": renderer._deferredWorker ? renderer._h : canvas.height,
+      "visibility": document.visibilityState,
+      "msSinceHidden": _hiddenAt < 0 ? -1 : Math.round(now - _hiddenAt),
+      "msSinceShown": Math.round(now - _shownAt),
+      "pageAgeMs": Math.round(now),
+      "gpu": _gpuInfo,
+    };
+  };
+
   const cppClear = Module["clearRenderer"];
   const cppResize = Module["resizeRenderer"];
+  const cppFlush = Module["flushRenderer"];
+
+  // Whether frames opened from now on ask for inkbleed (shrinkbleed). Takes
+  // the renderer object; a worker renderer still being created gets it once
+  // it resolves.
+  Module["rendererSetInkbleed"] = function (renderer, enabled) {
+    renderer._inkbleed = !!enabled;
+    const ptr = renderer._deferredWorker ? renderer._ptr : renderer["_ptr"];
+    if (ptr) {
+      cppSetInkbleed(ptr, renderer._inkbleed);
+    }
+  };
+
+  // A transferred canvas cannot transfer again, so re-attach reuses the worker
+  // renderer. One still being created binds the session once it resolves.
+  Module["redeferWorkerRenderer"] = function (renderer, sessionAddr) {
+    renderer._sessionAddr = sessionAddr;
+    if (resolveWorkerPtr(renderer)) {
+      syncWorkerSession(renderer);
+    }
+    return true;
+  };
+
+  // Gives the worker renderer and its GL context back. This is the only place
+  // they can be released: the renderer outlives any single session, so session
+  // teardown must leave it alone. False while the renderer is still being
+  // created — the caller keeps it and retires it later.
+  Module["deleteDeferredWorkerRenderer"] = function (renderer) {
+    if (!renderer || !renderer._deferredWorker) {
+      return false;
+    }
+    workerRenderers.delete(renderer);
+    const ptr = resolveWorkerPtr(renderer);
+    if (!ptr) {
+      return false;
+    }
+    Module["_riveDeleteDeferredWorkerRenderer"](ptr);
+    renderer._boundSession = 0;
+    renderer._ptr = 0;
+    renderer._ptrSlot = 0;
+    renderer._retired = true;
+    return true;
+  };
 
   // Track the active renderer so we know which GL context to restore after
   // ore operations that may have changed it.
   let _activeRenderer = null;
 
-  Module["clearRenderer"] = function (renderer, color) {
-    _activeRenderer = renderer;
-    GL.makeContextCurrent(renderer._handle);
-
+  // Backing policy is pushed onto the renderer by the Dart side
+  // (RenderResolution): an explicit physical size wins; otherwise size from
+  // the element's layout × devicePixelRatio × per-axis scales (which carry
+  // the ancestor paint scale under the display policy), capped at a logical
+  // max (aspect preserved). Everything is finally clamped to the GPU's
+  // render-target limit.
+  function backingSize(renderer) {
     const canvas = renderer._canvas;
-    // Backing policy is pushed onto the renderer by the Dart side
-    // (RenderResolution): an explicit physical size wins; otherwise size from
-    // the element's layout × devicePixelRatio × per-axis scales (which carry
-    // the ancestor paint scale under the display policy), capped at a logical
-    // max (aspect preserved). Everything is finally clamped to the GPU's
-    // render-target limit.
     let w, h;
     if (renderer._fixedWidth > 0 && renderer._fixedHeight > 0) {
       w = renderer._fixedWidth;
@@ -254,6 +584,30 @@ Module["onRuntimeInitialized"] = function () {
       w = Math.max(1, Math.floor(w * f));
       h = Math.max(1, Math.floor(h * f));
     }
+    return [w, h];
+  }
+
+  Module["clearRenderer"] = function (renderer, color) {
+    _activeRenderer = renderer;
+    if (renderer._deferredWorker) {
+      // The worker owns the GL context, nothing to make current here. Skip
+      // until the renderer is ready, the frame is dropped at flush.
+      const ptr = resolveWorkerPtr(renderer);
+      if (ptr) {
+        const [w, h] = backingSize(renderer);
+        if (w !== renderer._w || h !== renderer._h) {
+          renderer._w = w;
+          renderer._h = h;
+          Module["_resizeDeferredRendererOnWorker"](ptr, w, h);
+        }
+        cppClear(ptr, color);
+      }
+      return;
+    }
+    GL.makeContextCurrent(renderer._handle);
+
+    const canvas = renderer._canvas;
+    const [w, h] = backingSize(renderer);
     if (canvas.width != w || canvas.height != h) {
       canvas.width = w;
       canvas.height = h;
@@ -262,17 +616,26 @@ Module["onRuntimeInitialized"] = function () {
     cppClear(renderer["_ptr"], color);
   };
 
-  Module["stringViewU8"] = function (start) {
-    var wasmMemory = Module["wasmMemory"];
-    var buffer = wasmMemory ? wasmMemory["buffer"] : Module["HEAPU8"]["buffer"];
-    var data = wasmMemory
-      ? new Uint8Array(buffer, buffer.byteOffset, buffer.byteLength)
-      : Module["HEAPU8"];
-    var current = start;
-    while (data[current] != 0 && current < buffer.byteLength) {
-      current++;
+  // Flush takes the renderer object (immediate or deferred worker).
+  Module["flushRenderer"] = function (renderer) {
+    if (renderer._deferredWorker) {
+      const ptr = resolveWorkerPtr(renderer);
+      if (!ptr) {
+        // Unreachable when the producer gates on deferredRendererReady. No
+        // reset, the stream is stateful and creates must replay in order.
+        if (!renderer._warnedNotReady) {
+          renderer._warnedNotReady = true;
+          console.warn(
+            "rive_native: flush before worker renderer ready; " +
+              "gate frames on canAcceptDeferredFrame",
+          );
+        }
+        return;
+      }
+      cppFlush(ptr);
+      return;
     }
-    return new Uint8Array(buffer, start, current - start);
+    cppFlush(renderer["_ptr"]);
   };
 
   var nativeMakeGlyphPath = Module["makeGlyphPath"];
@@ -361,8 +724,8 @@ Module["onRuntimeInitialized"] = function () {
   };
 
   var nativeBreakLines = Module["breakLines"];
-  Module["breakLines"] = function (shape, width, align, wrap) {
-    var breakResult = nativeBreakLines(shape, width, align, wrap);
+  Module["breakLines"] = function (shape, width, align, wrap, wordBreak) {
+    var breakResult = nativeBreakLines(shape, width, align, wrap, wordBreak);
     return {
       "rawResult": breakResult,
       "results": Module["heapViewU8"](breakResult),
@@ -390,51 +753,40 @@ Module["onRuntimeInitialized"] = function () {
   };
 
   Module["heap"] = function (start, length) {
-    var wasmMemory = Module["wasmMemory"];
-    if (!wasmMemory) {
-      return Module["HEAPU8"]["buffer"];
-    }
-    return wasmMemory["buffer"];
+    return heapBuffer();
   };
 
   Module["heapViewU8"] = function (start, length) {
-    var wasmMemory = Module["wasmMemory"];
-    if (!wasmMemory) {
-      return new Uint8Array(Module["HEAPU8"]["buffer"], start, length);
-    }
-    return new Uint8Array(wasmMemory["buffer"], start, length);
+    return new Uint8Array(heapBuffer(), start, length);
+  };
+
+  // Writes str as NUL-terminated UTF-8 at start, in at most capacity bytes.
+  // Lone surrogates become U+FFFD, as Dart's utf8.encode writes them;
+  // stringToUTF8 alone would write invalid UTF-8. The regex covers Safari
+  // before 16.4, which lacks toWellFormed.
+  const loneSurrogate = /[\uD800-\uDFFF]/gu;
+  const replacement = String.fromCharCode(0xfffd);
+  Module["writeUtf8"] = function (start, str, capacity) {
+    const wellFormed = str.toWellFormed
+      ? str.toWellFormed()
+      : str.replace(loneSurrogate, replacement);
+    stringToUTF8(wellFormed, start, capacity);
   };
 
   Module["heapViewU16"] = function (start, length) {
-    var wasmMemory = Module["wasmMemory"];
-    if (!wasmMemory) {
-      return new Uint16Array(Module["HEAPU8"]["buffer"], start, length);
-    }
-    return new Uint16Array(wasmMemory["buffer"], start, length);
+    return new Uint16Array(heapBuffer(), start, length);
   };
 
   Module["heapViewU32"] = function (start, length) {
-    var wasmMemory = Module["wasmMemory"];
-    if (!wasmMemory) {
-      return new Uint32Array(Module["HEAPU8"]["buffer"], start, length);
-    }
-    return new Uint32Array(wasmMemory["buffer"], start, length);
+    return new Uint32Array(heapBuffer(), start, length);
   };
 
   Module["heapViewF32"] = function (start, length) {
-    var wasmMemory = Module["wasmMemory"];
-    if (!wasmMemory) {
-      return new Float32Array(Module["HEAPF32"]["buffer"], start, length);
-    }
-    return new Float32Array(wasmMemory["buffer"], start, length);
+    return new Float32Array(heapBuffer(), start, length);
   };
 
   Module["heapDataView"] = function (start, length) {
-    var wasmMemory = Module["wasmMemory"];
-    if (!wasmMemory) {
-      return new DataView(Module["HEAPU8"]["buffer"], start, length);
-    }
-    return new DataView(wasmMemory["buffer"], start, length);
+    return new DataView(heapBuffer(), start, length);
   };
 
   var scriptingWorkspaceResponse = Module["scriptingWorkspaceResponse"];

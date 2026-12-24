@@ -4,8 +4,17 @@ include: package:flutter_lints/flutter.yaml
 # https://dart.dev/guides/language/analysis-options
 
 analyzer:
+  errors:
+    # dart2wasm erases JS interop types, so these checks pass for any JS value.
+    invalid_runtime_check_with_js_interop_types: error
   exclude:
     - centaur/**
     - joel/**
     - sanity/**
-    - santity_integration_test/**
+    - sanity_integration_test/**
+    - build/**
+    - android/**
+    - ios/**
+    - windows/**
+    - macos/**
+    - linux/**

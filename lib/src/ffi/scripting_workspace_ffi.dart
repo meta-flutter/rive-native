@@ -10,8 +10,8 @@ import 'package:rive_native/scripting_workspace.dart';
 import 'package:rive_native/src/ffi/dynamic_library_helper.dart';
 import 'package:rive_native/src/ffi/rive_ffi.dart';
 import 'package:rive_native/src/ffi/rive_luau_ffi.dart' show initGPUScripting;
+import 'package:rive_native/src/ffi/rive_renderer_ffi.dart' show FFIRiveFactory;
 import 'package:rive_native/rive_native.dart' show RenderTexture;
-import 'package:rive_native/src/rive.dart' show Factory;
 import 'package:rive_native/utilities.dart';
 
 final DynamicLibrary _nativeLib = DynamicLibraryHelper.nativeLib;
@@ -19,12 +19,14 @@ final DynamicLibrary _nativeLib = DynamicLibraryHelper.nativeLib;
 Pointer<Void> Function(
   Pointer<NativeFunction<Void Function(Uint64)>>,
   bool,
+  bool,
 )
 _makeScriptingWorkspace = _nativeLib
     .lookup<
       NativeFunction<
         Pointer<Void> Function(
           Pointer<NativeFunction<Void Function(Uint64)>>,
+          Bool,
           Bool,
         )
       >
@@ -89,9 +91,26 @@ void Function(
 )
 _setScriptScope = _nativeLib
     .lookup<
-      NativeFunction<Void Function(Pointer<Void>, Pointer<Utf8>, Uint64, Uint64)>
+      NativeFunction<
+        Void Function(Pointer<Void>, Pointer<Utf8>, Uint64, Uint64)
+      >
     >('scriptingWorkspaceSetScriptScope')
     .asFunction();
+
+void Function(Pointer<Void> workspace, int libraryId, int mode)
+_setLibraryScriptMode = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>, Uint64, Uint8)>>(
+      'scriptingWorkspaceSetLibraryScriptMode',
+    )
+    .asFunction();
+
+void Function(Pointer<Void> workspace, Pointer<Utf8> prefix, int mode)
+    _setUnitScriptMode = _nativeLib
+        .lookup<
+            NativeFunction<
+                Void Function(Pointer<Void>, Pointer<Utf8>,
+                    Uint8)>>('scriptingWorkspaceSetUnitScriptMode')
+        .asFunction();
 
 void Function(
   Pointer<Void> workspace,
@@ -130,12 +149,12 @@ _removeLibraryImport = _nativeLib
     >('scriptingWorkspaceRemoveLibraryImport')
     .asFunction();
 
-int Function(Pointer<Void> workspace, Pointer<Utf8> scriptId)
-_rewriteRequires = _nativeLib
-    .lookup<NativeFunction<Uint64 Function(Pointer<Void>, Pointer<Utf8>)>>(
-      'scriptingWorkspaceRewriteRequires',
-    )
-    .asFunction();
+int Function(Pointer<Void> workspace, Pointer<Utf8> scriptId) _rewriteRequires =
+    _nativeLib
+        .lookup<NativeFunction<Uint64 Function(Pointer<Void>, Pointer<Utf8>)>>(
+          'scriptingWorkspaceRewriteRequires',
+        )
+        .asFunction();
 
 void Function(
   Pointer<Void> workspace,
@@ -172,6 +191,31 @@ _setScriptSourceWithType = _nativeLib
         )
       >
     >('scriptingWorkspaceSetScriptSourceWithType')
+    .asFunction();
+
+int Function(
+  Pointer<Void> workspace,
+  Pointer<Utf8> scriptId,
+  Pointer<Utf8> scriptName,
+  Pointer<Utf8> source,
+  Pointer<Utf8> formatScriptId,
+  Pointer<Utf8> formatExtension,
+  bool highlight,
+)
+_setDocumentSource = _nativeLib
+    .lookup<
+      NativeFunction<
+        Uint64 Function(
+          Pointer<Void>,
+          Pointer<Utf8>,
+          Pointer<Utf8>,
+          Pointer<Utf8>,
+          Pointer<Utf8>,
+          Pointer<Utf8>,
+          Bool,
+        )
+      >
+    >('scriptingWorkspaceSetDocumentSource')
     .asFunction();
 
 void Function(Pointer<Void> workspace) _checkScriptsWithRequires = _nativeLib
@@ -238,6 +282,12 @@ int Function(Pointer<Void> workspace, Pointer<Utf8> source) _format = _nativeLib
       'scriptingWorkspaceFormat',
     )
     .asFunction();
+int Function(Pointer<Void> workspace, Pointer<Utf8> source) _compileWGSL =
+    _nativeLib
+        .lookup<NativeFunction<Uint64 Function(Pointer<Void>, Pointer<Utf8>)>>(
+          'scriptingWorkspaceCompileWGSL',
+        )
+        .asFunction();
 
 int Function(
   Pointer<Void> workspace,
@@ -272,23 +322,93 @@ _compileAndSign = _nativeLib
     .asFunction();
 
 void Function(Pointer<Void> workspace, Pointer<Void> oreContext)
-    _scriptingWorkspaceSetOreContext = _nativeLib
-        .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>>(
-          'scriptingWorkspaceSetOreContext',
-        )
-        .asFunction();
+_scriptingWorkspaceSetOreContext = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>>(
+      'scriptingWorkspaceSetOreContext',
+    )
+    .asFunction();
 
 void Function(Pointer<Void> workspace, Pointer<Void> renderContext)
-    _scriptingWorkspaceSetRenderContext = _nativeLib
-        .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>>(
-          'scriptingWorkspaceSetRenderContext',
-        )
-        .asFunction();
+_scriptingWorkspaceSetRenderContext = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Void>)>>(
+      'scriptingWorkspaceSetRenderContext',
+    )
+    .asFunction();
 
 int Function(Pointer<Void> workspace, Pointer<Void> factory) _requestVM =
     _nativeLib
         .lookup<NativeFunction<Uint64 Function(Pointer<Void>, Pointer<Void>)>>(
           'scriptingWorkspaceRequestVM',
+        )
+        .asFunction();
+
+int Function(
+  Pointer<Void> workspace,
+  int simd,
+  bool forExport,
+  bool debugProbes,
+  bool fuel,
+  bool editTime,
+)
+_requestCompileWasmAs = _nativeLib
+    .lookup<
+      NativeFunction<
+        Uint64 Function(Pointer<Void>, Uint8, Bool, Bool, Bool, Bool)
+      >
+    >('scriptingWorkspaceRequestCompileWasmAs')
+    .asFunction();
+
+// Null on a native lib built before it, which bakes every library.
+final int Function(
+  Pointer<Void> workspace,
+  int simd,
+  bool forExport,
+  bool debugProbes,
+  bool fuel,
+  bool editTime,
+  Pointer<Utf8> excludedLibraries,
+)?
+_requestCompileWasmAsExcluding =
+    _nativeLib.providesSymbol('scriptingWorkspaceRequestCompileWasmAsExcluding')
+    ? _nativeLib
+          .lookup<
+            NativeFunction<
+              Uint64 Function(
+                Pointer<Void>,
+                Uint8,
+                Bool,
+                Bool,
+                Bool,
+                Bool,
+                Pointer<Utf8>,
+              )
+            >
+          >('scriptingWorkspaceRequestCompileWasmAsExcluding')
+          .asFunction()
+    : null;
+
+int Function(Pointer<Void> workspace, Pointer<Utf8> scriptId)
+_requestTranslateToAs = _nativeLib
+    .lookup<NativeFunction<Uint64 Function(Pointer<Void>, Pointer<Utf8>)>>(
+      'scriptingWorkspaceRequestTranslateToAs',
+    )
+    .asFunction();
+
+void Function(Pointer<Void> workspace, int simd) _setAsBakeOptions = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>, Uint8)>>(
+      'scriptingWorkspaceSetAsBakeOptions',
+    )
+    .asFunction();
+
+bool Function(Pointer<Void> workspace) _setBundledRascStd = _nativeLib
+    .lookup<NativeFunction<Bool Function(Pointer<Void>)>>(
+      'scriptingWorkspaceSetBundledRascStd',
+    )
+    .asFunction();
+void Function(Pointer<Void> workspace, Pointer<Utf8> dir) _setRascStdDir =
+    _nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Pointer<Utf8>)>>(
+          'scriptingWorkspaceSetRascStdDir',
         )
         .asFunction();
 
@@ -413,6 +533,13 @@ _scriptingWorkspaceHighlightRow = _nativeLib
     >('scriptingWorkspaceHighlightRow')
     .asFunction();
 
+FormatParseBuffer Function(Pointer<Void>, Pointer<Utf8> docId)
+_scriptingWorkspaceFormatParseData = _nativeLib
+    .lookup<
+      NativeFunction<FormatParseBuffer Function(Pointer<Void>, Pointer<Utf8>)>
+    >('scriptingWorkspaceFormatParseData')
+    .asFunction();
+
 Pointer<Uint8> Function() _nativeFontBytes = _nativeLib
     .lookup<NativeFunction<Pointer<Uint8> Function()>>('nativeFontBytes')
     .asFunction();
@@ -453,6 +580,13 @@ final class HighlightBuffer extends Struct {
   external Pointer<Uint32> data;
 }
 
+final class FormatParseBuffer extends Struct {
+  @Uint32()
+  external int count;
+
+  external Pointer<Uint8> data;
+}
+
 final class ScriptingWorkspaceResponseResultFFI extends Struct
     implements ScriptingWorkspaceResponseResult {
   @override
@@ -491,7 +625,7 @@ _scriptingWorkspaceResponse = _nativeLib
 class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   late Pointer<Void> _nativeWorkspace;
   NativeCallable<Void Function(Uint64)>? _callable;
-  ScriptingWorkspaceFFI({bool canvasEnabled = false}) {
+  ScriptingWorkspaceFFI({bool canvasEnabled = false, bool netEnabled = false}) {
     _callable = NativeCallable<Void Function(Uint64)>.listener(
       workReadyCallback,
     );
@@ -503,6 +637,7 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
             return _makeScriptingWorkspace(
               callback.nativeFunction,
               canvasEnabled,
+              netEnabled,
             );
           })();
   }
@@ -655,8 +790,23 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   void setScriptScope(String scriptId, int libraryId, int libraryVersionId) {
     final scriptIdNative = scriptId.toNativeUtf8(allocator: calloc);
     _setScriptScope(
-        _nativeWorkspace, scriptIdNative, libraryId, libraryVersionId);
+      _nativeWorkspace,
+      scriptIdNative,
+      libraryId,
+      libraryVersionId,
+    );
     calloc.free(scriptIdNative);
+  }
+
+  @override
+  void setLibraryScriptMode(int libraryId, LibraryScriptMode mode) =>
+      _setLibraryScriptMode(_nativeWorkspace, libraryId, mode.index);
+
+  @override
+  void setUnitScriptMode(String prefix, LibraryScriptMode mode) {
+    final prefixNative = prefix.toNativeUtf8(allocator: calloc);
+    _setUnitScriptMode(_nativeWorkspace, prefixNative, mode.index);
+    calloc.free(prefixNative);
   }
 
   @override
@@ -749,6 +899,42 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   }
 
   @override
+  Future<HighlightResult> setDocumentSource(
+    String scriptId,
+    String scriptName,
+    String source, {
+    required String formatScriptId,
+    required String formatExtension,
+    bool highlight = false,
+  }) async {
+    final scriptIdNative = scriptId.toNativeUtf8(allocator: calloc);
+    final scriptNameNative = scriptName.toNativeUtf8(allocator: calloc);
+    final sourceNative = toNativeString(source);
+    final formatScriptIdNative = formatScriptId.toNativeUtf8(allocator: calloc);
+    final formatExtensionNative = formatExtension.toNativeUtf8(
+      allocator: calloc,
+    );
+    final workId = _setDocumentSource(
+      _nativeWorkspace,
+      scriptIdNative,
+      scriptNameNative,
+      sourceNative,
+      formatScriptIdNative,
+      formatExtensionNative,
+      highlight,
+    );
+    calloc.free(formatExtensionNative);
+    calloc.free(formatScriptIdNative);
+    calloc.free(scriptNameNative);
+    calloc.free(scriptIdNative);
+    if (!highlight) {
+      unawaited(registerCompleter(workId));
+      return HighlightResult(HighlightResultType.unknown);
+    }
+    return registerCompleter(workId);
+  }
+
+  @override
   void removeScriptSource(String scriptId) {
     _removeScriptSource(_nativeWorkspace, toNativeString(scriptId));
   }
@@ -792,6 +978,13 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   @override
   void checkScriptsWithRequires() {
     _checkScriptsWithRequires(_nativeWorkspace);
+  }
+
+  @override
+  Future<WgslCompileResult> compileWGSL(String source) async {
+    final sourceNative = toNativeString(source);
+    final workId = _compileWGSL(_nativeWorkspace, sourceNative);
+    return registerCompleter(workId);
   }
 
   @override
@@ -883,6 +1076,93 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   }
 
   @override
+  Future<WasmModuleResult?> requestCompileWasmAs({
+    WasmSimd simd = WasmSimd.on,
+    bool forExport = false,
+    bool debugProbes = false,
+    bool fuel = false,
+    bool editTime = false,
+    List<int> excludedLibraries = const [],
+  }) {
+    final excluding = _requestCompileWasmAsExcluding;
+    if (excludedLibraries.isEmpty || excluding == null) {
+      final workId = _requestCompileWasmAs(
+        _nativeWorkspace,
+        simd.index,
+        forExport,
+        debugProbes,
+        fuel,
+        editTime,
+      );
+      return registerCompleter(workId);
+    }
+    final excludedNative = excludedLibraries
+        .join(',')
+        .toNativeUtf8(allocator: calloc);
+    final workId = excluding(
+      _nativeWorkspace,
+      simd.index,
+      forExport,
+      debugProbes,
+      fuel,
+      editTime,
+      excludedNative,
+    );
+    calloc.free(excludedNative);
+    return registerCompleter(workId);
+  }
+
+  @override
+  void setAsBakeOptions({WasmSimd simd = WasmSimd.on}) =>
+      _setAsBakeOptions(_nativeWorkspace, simd.index);
+
+  @override
+  bool setBundledRascStd() => _setBundledRascStd(_nativeWorkspace);
+
+  @override
+  void setRascStdDir(String dir) {
+    final dirNative = dir.toNativeUtf8(allocator: calloc);
+    _setRascStdDir(_nativeWorkspace, dirNative);
+    calloc.free(dirNative);
+  }
+
+  @override
+  Future<AsTranslation?> requestTranslateToAs(String scriptId) {
+    final scriptIdNative = scriptId.toNativeUtf8(allocator: calloc);
+    final workId = _requestTranslateToAs(_nativeWorkspace, scriptIdNative);
+    calloc.free(scriptIdNative);
+    return registerCompleter(workId);
+  }
+
+  @override
+  Future<HighlightResult> setAnimaScriptSource(
+    String scriptId,
+    String scriptName,
+    String source, {
+    bool highlight = false,
+  }) async {
+    final scriptIdNative = scriptId.toNativeUtf8(allocator: calloc);
+    final scriptNameNative = scriptName.toNativeUtf8(allocator: calloc);
+    final sourceNative = toNativeString(source);
+    // ScriptType::AnimaScript = 5
+    final workId = _setScriptSourceWithType(
+      _nativeWorkspace,
+      scriptIdNative,
+      scriptNameNative,
+      sourceNative,
+      5,
+      highlight,
+    );
+    calloc.free(scriptNameNative);
+    calloc.free(scriptIdNative);
+    if (!highlight) {
+      unawaited(registerCompleter(workId));
+      return HighlightResult(HighlightResultType.unknown);
+    }
+    return registerCompleter(workId);
+  }
+
+  @override
   Future<bool> checkNeedsRecompile(String scriptId) {
     final scriptIdNative = scriptId.toNativeUtf8(allocator: calloc);
     final workId = _checkNeedsRecompile(_nativeWorkspace, scriptIdNative);
@@ -938,6 +1218,20 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   }
 
   @override
+  Uint8List? formatParseData(String docId) {
+    final docIdNative = toNativeString(docId);
+    final result = _scriptingWorkspaceFormatParseData(
+      _nativeWorkspace,
+      docIdNative,
+    );
+    if (result.data == nullptr) {
+      return null;
+    }
+    // The pointer aliases a native scratch buffer; copy before the next call.
+    return Uint8List.fromList(result.data.asTypedList(result.count));
+  }
+
+  @override
   Future<InsertionCompletion> completeInsertion(
     String scriptName,
     ScriptPosition position,
@@ -973,8 +1267,11 @@ class ScriptingWorkspaceFFI extends ScriptingWorkspace {
   ).toDartString();
 }
 
-ScriptingWorkspace makeScriptingWorkspace({bool canvasEnabled = false}) =>
-    ScriptingWorkspaceFFI(canvasEnabled: canvasEnabled);
+ScriptingWorkspace makeScriptingWorkspace({
+  bool canvasEnabled = false,
+  bool netEnabled = false,
+}) =>
+    ScriptingWorkspaceFFI(canvasEnabled: canvasEnabled, netEnabled: netEnabled);
 
 /// Configures GPU scripting on native. Skips when [renderTexture] is null —
 /// callers without a backing texture (headless/test paths) wouldn't have a
@@ -987,20 +1284,26 @@ void configureGPUFromRenderTextureImpl(
   final oreCtxAddress = initGPUScriptingForPlatform();
   if (oreCtxAddress != 0) {
     workspace.setOreContext(oreCtxAddress);
-    workspace.setRenderContext(Factory.rive.nativePointerAddress);
+    // Not Factory.rive, that resolves to the session and its pointer is the
+    // session, not the render context this wants.
+    workspace.setRenderContext(FFIRiveFactory.instance.nativePointerAddress);
   }
 }
 
 /// Initialises ore::Context via the RenderContext's backend impl. Returns the
-/// pointer address (0 on failure). Process-lifetime; pass to
-/// [ScriptingWorkspace.setOreContext] on every workspace you create.
+/// pointer address (0 on failure). Lives as long as this engine's render
+/// context; pass to [ScriptingWorkspace.setOreContext] on every workspace you
+/// create.
 int initGPUScriptingForPlatform() {
-  final rcPtr = Pointer<Void>.fromAddress(Factory.rive.nativePointerAddress);
+  final rcPtr = Pointer<Void>.fromAddress(
+    FFIRiveFactory.instance.nativePointerAddress,
+  );
   if (rcPtr == nullptr) {
     return 0;
   }
   return initGPUScripting(rcPtr).address;
 }
+
 Uint8List getNativeFontBytes() {
   final bytes = _nativeFontBytes();
   final size = _nativeFontSize();

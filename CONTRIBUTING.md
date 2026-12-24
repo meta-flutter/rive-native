@@ -64,22 +64,22 @@ Run `make help` to see all available targets.
 
 #### Step 1: Build Native Libraries
 
-Build the native static libraries with the `no-lto` flag (required for XCFramework compatibility):
+Build the native static libraries:
 
 **macOS:**
 ```bash
 cd native
-./build.sh release no-lto flutter-runtime
+./build.sh release flutter-runtime
 ```
 
 **iOS (device + simulator):**
 ```bash
 cd native
-./build.sh release ios no-lto flutter-runtime
-./build.sh release ios emulator no-lto flutter-runtime
+./build.sh release ios flutter-runtime
+./build.sh release ios emulator flutter-runtime
 ```
 
-The `no-lto` flag is important - XCFrameworks require native object code, not LLVM bitcode produced by LTO.
+CocoaPods links these archives into the app, so publishing builds them a second time with `no-lto`.
 
 #### Step 2: Build XCFrameworks
 
@@ -104,18 +104,18 @@ cd native
 ```
 
 This will:
-- Merge all static libraries into a single library
-- Create the XCFramework with headers
+- Link the static libraries into a dynamic `RiveNative.framework` with a dSYM
+- Create the XCFramework
 - Copy the XCFramework to the local `Frameworks/` directory
 - Generate a zipped XCFramework
-- Calculate the SPM checksum
-- Update Package.swift with the checksum
+
+`update_spm_package.sh` then updates Package.swift with the version and checksum.
 
 #### Step 3: Configure Package.swift for Local Testing
 
-Edit the Package.swift files to use the local path instead of the remote URL.
+Edit the Package.swift files to use the local path instead of the remote URL. A source checkout needs this for any SPM build: the published binary can lag behind the plugin source.
 
-In `macos/rive_native/Package.swift` and `ios/rive_native/Package.swift`, uncomment the local path and comment out the URL version:
+`native/spm_use_local_binary.sh <ios|macos|all>` makes this edit, and `native/spm_use_local_binary.sh <ios|macos|all> restore` checks the committed file out again, dropping any other edits to it. By hand: in `macos/rive_native/Package.swift` and `ios/rive_native/Package.swift`, uncomment the local path and comment out the URL version:
 
 ```swift
 // FOR LOCAL TESTING: Use local path (uncomment this)
@@ -171,18 +171,12 @@ flutter run -d macos  # Without SPM enabled
 1. Build XCFrameworks
 2. Upload zipped XCFrameworks to CDN at versioned URLs
 3. Comment out `.binaryTarget(path: ...)` in Package.swift
-4. Uncomment `.binaryTarget(url: ..., checksum: ...)` - the `build_xcframework.sh` script automatically updates checksums
+4. Uncomment `.binaryTarget(url: ..., checksum: ...)` - `update_spm_package.sh` updates the version and checksum
 
 ## Troubleshooting
 
 ### "symbol not found" errors at runtime
-FFI symbols need to be force-linked because they're only accessed via `dlsym` at runtime. The plugin registration code in `rive_native_plugin.mm` calls functions that reference key symbols, forcing the linker to include them. If you add new FFI entry points, ensure they're referenced from the plugin registration.
-
-### XCFramework build fails with "Unknown header: 0xb17c0de"
-Libraries were built with LTO. Rebuild with `no-lto` flag:
-```bash
-./build.sh release no-lto flutter-runtime
-```
+Dart finds FFI functions with `dlsym`. `build_xcframework.sh` exports every `EXPORT` function in `librive_native.a` from the framework and fails if one is missing, and the podspecs force-load `librive_native.a`. A new FFI function needs `EXPORT` and must live in `librive_native.a`.
 
 ### SPM can't find XCFramework
 1. Make sure you've run `build_xcframework.sh` which copies the framework to `Frameworks/`
@@ -194,12 +188,16 @@ Libraries were built with LTO. Rebuild with `no-lto` flag:
 3. Make sure the local path is uncommented in Package.swift
 
 ### Headers not found during SPM build
-Rebuild the XCFramework - headers are copied into it during the build process.
+The plugin compiles against `native/include` (see `cxxSettings` in Package.swift); the framework ships no headers.
+
+## Changelog
+
+Don't edit `CHANGELOG.md` in a PR. Add a fragment to `changelog.d/` instead, and only for a change people using the runtime will notice. See [changelog.d/README.md](changelog.d/README.md).
 
 ## Release Process
 
-1. Build native libraries with `no-lto` flag
-2. Run `build_xcframework.sh all`
+1. Build native libraries
+2. Run `build_xcframework.sh all`, then rebuild the libraries with `no-lto` for CocoaPods
 3. Upload XCFramework zips to CDN at versioned URLs
 4. Update Package.swift files to use url/checksum (comment out path, uncomment url)
 5. Commit the updated Package.swift files

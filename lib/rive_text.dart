@@ -1,4 +1,5 @@
 import 'dart:collection';
+import 'dart:math' show max, min;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -53,9 +54,143 @@ abstract class RawPath with IterableMixin<RawPathCommand> {
 
 enum TextDirection { ltr, rtl }
 
-enum TextAlign { left, right, center }
+/// The alignment of each line. Must stay index identical with TextAlign in
+/// the C++ runtime's text_engine.hpp.
+enum TextAlign {
+  left,
+  right,
+  center,
+
+  /// Stretches every line but a paragraph's last to the width by widening
+  /// its whitespace (see [LineJustification]). The line breaker starts each
+  /// line where its paragraph's direction starts.
+  justify
+}
+
+/// Whether [codepoint] is whitespace a justified line widens. Must match
+/// isWhiteSpace in the C++ runtime's text_engine.cpp.
+bool isJustifiableWhiteSpace(int codepoint) =>
+    codepoint <= 0x20 ||
+    codepoint == 0x85 ||
+    codepoint == 0x1680 ||
+    (codepoint >= 0x2000 && codepoint <= 0x200B && codepoint != 0x2007) ||
+    codepoint == 0x2028 ||
+    codepoint == 0x2029 ||
+    codepoint == 0x205F ||
+    codepoint == 0x3000;
+
+/// How a line places its glyphs: as the line breaker did ([none]), or
+/// justified to a width, starting at 0 with each of its whitespace glyphs
+/// widened by [gap]. Mirrors OrderedLine::justify in the C++ runtime.
+class LineJustification {
+  /// What each whitespace glyph gains.
+  final double gap;
+  final List<int> _codepoints;
+
+  /// The text indices of the justified line's glyphs, [_firstText, _endText).
+  /// Only whitespace among them widens: a text editor's line runs on past
+  /// the trailing whitespace the line breaker left off, which justify didn't
+  /// count.
+  final int _firstText;
+  final int _endText;
+
+  const LineJustification._(
+      this.gap, this._codepoints, this._firstText, this._endText);
+
+  /// Leaves a line as the line breaker placed it.
+  static const LineJustification none = LineJustification._(0, <int>[], 0, 0);
+
+  /// Justifies [line] of [paragraph] to [width]. [codepoints] are the shaped
+  /// text's, which glyph text indices index. [none] when the line has no
+  /// whitespace or no room to grow.
+  factory LineJustification.of(
+    GlyphLine line,
+    Paragraph paragraph,
+    List<int> codepoints,
+    double width,
+  ) {
+    var gaps = 0;
+    var lineWidth = 0.0;
+    var firstText = codepoints.length;
+    var endText = 0;
+    for (final glyph in line.glyphs(paragraph)) {
+      lineWidth += glyph.run.advanceAt(glyph.index);
+      final textIndex = glyph.run.textIndexAt(glyph.index);
+      firstText = min(firstText, textIndex);
+      endText = max(endText, textIndex + 1);
+      if (textIndex < codepoints.length &&
+          isJustifiableWhiteSpace(codepoints[textIndex])) {
+        gaps++;
+      }
+    }
+    if (gaps == 0 || width <= lineWidth) {
+      return none;
+    }
+    return LineJustification._(
+        (width - lineWidth) / gaps, codepoints, firstText, endText);
+  }
+
+  /// Every line of [lines] as [align] places it: for justify, all but each
+  /// paragraph's last line justified to [width]; [none] otherwise.
+  static List<List<LineJustification>> forLines(
+    TextShapeResult shape,
+    BreakLinesResult lines,
+    TextAlign align,
+    List<int> codepoints,
+    double width,
+  ) {
+    final result = <List<LineJustification>>[];
+    for (var p = 0; p < lines.length; p++) {
+      final paragraphLines = lines[p];
+      final paragraph = shape.paragraphs[p];
+      result.add([
+        for (var l = 0; l < paragraphLines.length; l++)
+          align == TextAlign.justify && l != paragraphLines.length - 1
+              ? LineJustification.of(
+                  paragraphLines[l], paragraph, codepoints, width)
+              : none,
+      ]);
+    }
+    return result;
+  }
+
+  bool get isJustified => gap != 0;
+
+  /// Where [line] starts: 0 once justified, where the line breaker put it
+  /// otherwise.
+  double startX(GlyphLine line) => gap == 0 ? line.startX : 0;
+
+  /// [glyph]'s advance as the line places it.
+  double advanceOf(LineRunGlyph glyph) {
+    final advance = glyph.run.advanceAt(glyph.index);
+    if (gap == 0) {
+      return advance;
+    }
+    final textIndex = glyph.run.textIndexAt(glyph.index);
+    return textIndex >= _firstText &&
+            textIndex < _endText &&
+            textIndex < _codepoints.length &&
+            isJustifiableWhiteSpace(_codepoints[textIndex])
+        ? advance + gap
+        : advance;
+  }
+}
 
 enum TextWrap { wrap, noWrap }
+
+/// How a word that doesn't fit the line may be split. Mirrors the useful
+/// half of CSS overflow-wrap + word-break, and must stay index identical
+/// with TextWordBreak in the C++ runtime's text_engine.hpp.
+enum TextWordBreak {
+  /// overflow-wrap: break-word. The historical (and default) behavior.
+  breakWord,
+
+  /// overflow-wrap: normal. A word that doesn't fit overflows the box.
+  normal,
+
+  /// word-break: break-all. Cut at any cluster to pack every line.
+  breakAll,
+}
 
 enum VerticalTextAlign { top, bottom, middle }
 
@@ -79,11 +214,30 @@ enum TextOrigin {
   baseline,
 }
 
-/// Top edge the vertical bounding box is trimmed to.
-enum TextTrimTop { none, cap, ex }
+/// Top edge the vertical bounding box is trimmed to. [ink] is the highest
+/// glyph outline on the first line.
+enum TextTrimTop { none, cap, ex, ink }
 
-/// Bottom edge the vertical bounding box is trimmed to.
-enum TextTrimBottom { none, alphabetic, text }
+/// Bottom edge the vertical bounding box is trimmed to. [ink] is the lowest
+/// glyph outline on the last line.
+enum TextTrimBottom { none, alphabetic, text, ink }
+
+/// Vertical extent of a glyph's outline at a font size of 1, stored like
+/// [Font.ascent] (up is -Y): [top] is its highest point and [bottom] its
+/// lowest.
+typedef GlyphInkExtents = ({double top, double bottom});
+
+/// A font's underline and strikeout strokes at a font size of 1. Each
+/// position is the distance from the baseline to the top of its stroke, y
+/// down (so an underline's is positive), as the post and OS/2 tables define
+/// them. Fonts without those tables get fallbacks, so both thicknesses are
+/// always positive.
+typedef TextDecorationMetrics = ({
+  double underlinePosition,
+  double underlineThickness,
+  double strikeoutPosition,
+  double strikeoutThickness,
+});
 
 /// [Text.verticalTrimValue] packs an independent top and bottom trim edge so
 /// new edge types can be added later without introducing a new property. The
@@ -169,6 +323,9 @@ abstract class GlyphRun {
   int get glyphCount;
   TextDirection get direction;
   int get level;
+
+  /// The [TextLanguages] slot the run was shaped with, 0 for the system's.
+  int get language;
   int glyphIdAt(int index);
   int textIndexAt(int index);
   double advanceAt(int index);
@@ -219,6 +376,41 @@ abstract class GlyphLine {
     var startGRun = glyphRuns[startRun];
     var endGRun = glyphRuns[endRun];
     return endGRun.xAt(endIndex) - startGRun.xAt(startIndex);
+  }
+
+  /// [glyph]'s advance as this line places it. A line that a
+  /// [LineJustification] stretched adds its gap to whitespace.
+  double advanceOf(LineRunGlyph glyph) => glyph.run.advanceAt(glyph.index);
+
+  /// Where this line starts when drawn with [glyphs], given the [alignment]
+  /// it was broken with. Matches [startX] unless [glyphs] (like those from
+  /// [glyphsWithEllipsis]) change the line's width. The line breaker aligned
+  /// the full line, which overflows the box when it doesn't wrap, so shift by
+  /// however much the width changed to keep right and center aligned lines
+  /// inside the box.
+  double alignedStartX(
+    Paragraph paragraph,
+    TextAlign alignment,
+    Iterable<LineRunGlyph> glyphs,
+  ) {
+    double drawnWidth = 0;
+    for (final glyph in glyphs) {
+      drawnWidth += glyph.run.advanceAt(glyph.index);
+    }
+    final widthChange = width(paragraph) - drawnWidth;
+    switch (alignment) {
+      case TextAlign.right:
+        return startX + widthChange;
+      case TextAlign.center:
+        return startX + widthChange / 2;
+      case TextAlign.justify:
+        // Never stretched: it sits where its paragraph starts.
+        return paragraph.direction == TextDirection.rtl
+            ? startX + widthChange
+            : startX;
+      case TextAlign.left:
+        return startX;
+    }
   }
 
   /// Returns an iterator that traverses the glyphs in a line in visual order
@@ -275,6 +467,7 @@ abstract class GlyphLine {
     double ellipsisWidth = 0;
     double x = 0;
     double ellipsisFontSize = 0;
+    int ellipsisLanguage = 0;
     int startGIndex = startIndex;
     GlyphRun? endRunRef;
     bool addedEllipsis = false;
@@ -308,14 +501,22 @@ abstract class GlyphLine {
     startGIndex = startIndex;
     for (int i = startRun; i < endRun + 1; i++) {
       var run = glyphRuns[i];
-      if (run.font != ellipsisFont && run.fontSize != ellipsisFontSize) {
+      // The language shapes the ellipsis too (its forms and fallback), so a
+      // run in another one reshapes it like another font would.
+      if (run.font != ellipsisFont ||
+          run.fontSize != ellipsisFontSize ||
+          run.language != ellipsisLanguage) {
         // Track the latest we've checked (even if we discard it so we don't try
         // to do this again for this ellipsis).
         ellipsisFont = run.font;
         ellipsisFontSize = run.fontSize;
+        ellipsisLanguage = run.language;
 
         // Get the next shape so we can check if it fits, otherwise keep using
-        // the last one.
+        // the last one. Shape in the paragraph's direction so the ellipsis
+        // resolves to the paragraph's level and orders to its end edge (the
+        // left of a right to left paragraph), instead of always flowing left
+        // to right.
         var nextEllipsisShape = run.font.shape(
           ellipsis,
           [
@@ -324,8 +525,10 @@ abstract class GlyphLine {
               fontSize: run.fontSize,
               unicharCount: ellipsis.length,
               styleId: run.styleId,
+              language: run.language,
             ),
           ],
+          direction: paragraph.direction,
         );
         // Hard assumption one run and para
         var para = nextEllipsisShape.paragraphs.first;
@@ -343,6 +546,8 @@ abstract class GlyphLine {
           ellipsisRun = nextEllipsisRun;
           ellipsisShape?.dispose();
           ellipsisShape = nextEllipsisShape;
+        } else {
+          nextEllipsisShape.dispose();
         }
       }
 
@@ -408,7 +613,8 @@ abstract class BreakLinesResult extends ListBase<List<GlyphLine>> {
 abstract class TextShapeResult {
   List<Paragraph> get paragraphs;
   void dispose();
-  BreakLinesResult breakLines(double width, TextAlign alignment, TextWrap wrap);
+  BreakLinesResult breakLines(double width, TextAlign alignment, TextWrap wrap,
+      [TextWordBreak wordBreak = TextWordBreak.breakWord]);
 }
 
 /// A representation of a styled section of text in Rive.
@@ -419,6 +625,10 @@ class TextRun {
   final double letterSpacing;
   final int unicharCount;
   final int styleId;
+
+  /// The run's language as a [TextLanguages] slot, 0 to shape with the
+  /// system languages.
+  final int language;
   final Object? userData;
 
   TextRun({
@@ -428,12 +638,14 @@ class TextRun {
     this.lineHeight = -1.0,
     this.letterSpacing = 0,
     this.styleId = 0,
+    this.language = 0,
     this.userData,
   });
 
   TextRun copyWith({
     int? unicharCount,
     int? styleId,
+    int? language,
     Object? userData,
     Font? font,
     double? fontSize,
@@ -447,6 +659,7 @@ class TextRun {
         letterSpacing: letterSpacing ?? this.letterSpacing,
         unicharCount: unicharCount ?? this.unicharCount,
         styleId: styleId ?? this.styleId,
+        language: language ?? this.language,
         userData: userData ?? this.userData,
       );
 
@@ -460,10 +673,42 @@ class TextRun {
       other.fontSize == fontSize &&
       other.unicharCount == unicharCount &&
       other.styleId == styleId &&
+      other.language == language &&
       other.userData == userData;
 
   @override
-  int get hashCode => Object.hash(font, fontSize, unicharCount, styleId);
+  int get hashCode =>
+      Object.hash(font, fontSize, unicharCount, styleId, language);
+}
+
+/// The languages text shapes and falls back with, like HTML's lang: usually
+/// BCP 47 tags, but any string is kept as written.
+///
+/// They are interned into the native runtime's table, so a [TextRun] carries
+/// one as a small slot number.
+abstract class TextLanguages {
+  /// The slot for [tag], kept exactly as written, added if new. 0 for an
+  /// empty one, which shapes with the system languages.
+  static int intern(String tag) => tag.isEmpty ? 0 : internTextLanguage(tag);
+
+  /// The host's preferred languages, most preferred first, like
+  /// navigator.languages: what text without a language of its own shapes
+  /// with, and what fallback requests list after a text's own language.
+  /// Stops following the platform's (see [followPlatformLocales]).
+  static void setSystemLanguages(List<String> languages) {
+    _stopFollowing?.call();
+    _stopFollowing = null;
+    setSystemTextLanguages(languages);
+  }
+
+  static void Function()? _stopFollowing;
+
+  /// Uses the platform's preferred locales as the system languages, now and
+  /// whenever they change, until [setSystemLanguages] sets others.
+  /// [RiveNative.init] starts this.
+  static void followPlatformLocales() {
+    _stopFollowing ??= followPlatformLanguages(setSystemTextLanguages);
+  }
 }
 
 abstract class FontTag {
@@ -592,6 +837,24 @@ abstract class Font {
     return decodeFont(bytes);
   }
 
+  /// Maps the font at [path] instead of reading it into memory: the pages stay
+  /// clean, file-backed and evictable, and nothing is copied.
+  ///
+  /// Only for trusted, stable local files — system fonts are the intended use.
+  /// The mapping stays live for the returned font's lifetime, and null covers
+  /// **only** failures detected during this call: an unsupported platform (web,
+  /// Windows), a native library predating this export, a missing, unreadable,
+  /// empty or oversized file, or a blob harfbuzz refuses. It says nothing about later access — if the file is
+  /// truncated or its backing storage goes away, faulting a page in raises
+  /// SIGBUS and terminates the process rather than returning an error.
+  ///
+  /// Do not use for user-supplied paths, removable media or network volumes;
+  /// read the bytes and use [decode] instead. Callers must always have a
+  /// [decode] fallback for the platforms that return null.
+  static Font? decodeFile(String path) {
+    return decodeFontFile(path);
+  }
+
   double get ascent;
   double get descent;
 
@@ -601,10 +864,24 @@ abstract class Font {
   double get capHeight;
   double get xHeight;
 
+  /// Where this font draws underlines and strikethroughs, see
+  /// [TextDecorationMetrics].
+  TextDecorationMetrics get decorationMetrics;
+
   double lineHeight(double fontSize) => (-ascent + descent) * fontSize;
 
-  static void setFallbacks(List<Font> fonts) {
+  /// The fonts tried for glyphs a text's font lacks. [languages] gives each
+  /// font's BCP 47 tag, null for a font that serves any language; a font
+  /// for one of the text's languages is tried before the rest.
+  static void setFallbacks(List<Font> fonts, {List<String?>? languages}) {
     setFallbackFonts(fonts);
+    if (languages != null) {
+      assert(languages.length == fonts.length);
+      setFallbackFontLanguages([
+        for (final language in languages)
+          language == null ? 0 : TextLanguages.intern(language),
+      ]);
+    }
   }
 
   static bool _fallbackFontsEnabled = true;
@@ -651,6 +928,15 @@ abstract class Font {
   }
 
   RawPath extractGlyphPath(int glyphId);
+
+  final _inkExtents = HashMap<int, GlyphInkExtents?>();
+
+  /// The extent of [glyphId]'s outline, or null for a glyph that draws
+  /// nothing, like a space.
+  GlyphInkExtents? glyphInkExtents(int glyphId) =>
+      _inkExtents.putIfAbsent(glyphId, () => extractGlyphInkExtents(glyphId));
+
+  GlyphInkExtents? extractGlyphInkExtents(int glyphId);
 
   /// Whether this font contains any COLR color glyphs (emoji).
   bool get hasColorGlyphs => false;
@@ -737,6 +1023,10 @@ abstract class Font {
 abstract class TextHelper {
   double convertStringToNumber(String value);
   double convertIntToNumber(int value);
+
+  /// Formats [value] with a printf-style [spec] exactly like the runtime's
+  /// string template converter. Null when the native library predates it.
+  String? formatTemplateNumber(double value, String spec);
   static TextHelper? init() {
     return initTextHelper();
   }

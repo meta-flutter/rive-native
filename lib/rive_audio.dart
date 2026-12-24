@@ -3,7 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'src/ffi/rive_audio_ffi.dart'
     if (dart.library.js_interop) 'src/web/rive_audio_web.dart';
 
-enum AudioFormat { unknown, wav, flac, mp3, vorbis, buffered }
+enum AudioFormat { unknown, wav, flac, mp3, vorbis, buffered, opus }
 
 abstract class AudioEngine {
   static const playbackSampleRate = 44100;

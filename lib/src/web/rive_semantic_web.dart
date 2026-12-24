@@ -178,9 +178,9 @@ class SemanticsWasm {
       return SemanticsDiffNode(
         id: data.getUint32(o, Endian.little),
         role: SemanticRole.fromValue(data.getUint32(o + 4, Endian.little)),
-        label: labelPtr == 0 ? '' : RiveWasm.toDartString(labelPtr),
-        value: valuePtr == 0 ? '' : RiveWasm.toDartString(valuePtr),
-        hint: hintPtr == 0 ? '' : RiveWasm.toDartString(hintPtr),
+        label: RiveWasm.toDartString(labelPtr),
+        value: RiveWasm.toDartString(valuePtr),
+        hint: RiveWasm.toDartString(hintPtr),
         stateFlags: data.getUint32(o + 20, Endian.little),
         traitFlags: data.getUint32(o + 24, Endian.little),
         minX: data.getFloat32(o + 28, Endian.little),

@@ -15,6 +15,7 @@ import 'package:rive_native/utilities.dart';
 
 late js.JSFunction _riveVMCreate;
 late js.JSFunction _riveVMDestroy;
+js.JSFunction? _riveVMDisplayScaleFn;
 late js.JSFunction _riveVMGetState;
 late js.JSFunction _riveVMAdopt;
 late js.JSFunction _riveLuaLoad;
@@ -34,6 +35,12 @@ late js.JSFunction _riveLuaPushNumber;
 late js.JSFunction _riveLuaPushValue;
 late js.JSFunction _riveLuaPushRenderer;
 late js.JSFunction _riveLuaPushArtboard;
+late js.JSFunction _riveLuaDrawArtboardToStackRenderer;
+late js.JSFunction _riveLuaMakeTransitionLease;
+late js.JSFunction _riveLuaEndTransitionLease;
+late js.JSFunction _riveLuaPushTransitionArtboard;
+late js.JSFunction _riveLuaPushBuffer;
+late js.JSFunction _riveLuaToBuffer;
 late js.JSFunction _riveLuaPushViewModelInstanceValue;
 late js.JSFunction _riveLuaScriptedRendererEnd;
 late js.JSFunction _riveLuaSetTop;
@@ -48,6 +55,8 @@ late js.JSFunction _riveLuaPushBoolean;
 late js.JSFunction _riveLuaPushClosure;
 late js.JSFunction _riveLuaPushDataContext;
 late js.JSFunction _riveLuaPushDataContextViewModel;
+late js.JSFunction? _riveLuaPushViewModelInstance;
+late js.JSFunction? _riveLuaPushGlobalViewModelNames;
 late js.JSFunction _riveLuaCreateMetaTable;
 late js.JSFunction _riveLuaCreateViewModelInstance;
 late js.JSFunction _riveLuaCreateViewModelInstanceFromInstance;
@@ -57,6 +66,7 @@ late js.JSFunction _riveStackDump;
 late js.JSFunction _riveLuaRef;
 late js.JSFunction _riveLuaUnref;
 late js.JSFunction _riveLuaRawGeti;
+late js.JSFunction _riveLuaRawSeti;
 late js.JSFunction _riveLuaConsole;
 late js.JSFunction _riveLuaConsoleClear;
 late js.JSFunction _riveLuaGC;
@@ -82,6 +92,8 @@ late js.JSFunction _riveLuaPushMatrixX;
 late js.JSFunction _riveLuaPushMatrixY;
 late js.JSFunction _riveLuaToVector;
 late js.JSFunction _riveLuaPushPointerEvent;
+late js.JSFunction _riveLuaPushScrollEvent;
+late js.JSFunction _riveLuaScrollEventHitResult;
 late js.JSFunction _riveLuaPushPointerListenerInvocation;
 late js.JSFunction _riveLuaPushKeyboardListenerInvocation;
 late js.JSFunction _riveLuaPushScriptedKeyboardInvocation;
@@ -94,6 +106,9 @@ late js.JSFunction _riveLuaPushNoneListenerInvocation;
 late js.JSFunction _riveLuaPushGamepadListenerInvocation;
 late js.JSFunction _riveLuaPushScriptedGamepadInvocation;
 late js.JSFunction _riveLuaPointerEventHitResult;
+late js.JSFunction _riveLuaKeyboardInvocationHitResult;
+late js.JSFunction _riveLuaTextInputInvocationHitResult;
+late js.JSFunction _riveLuaEndListenerInvocation;
 late js.JSFunction _riveLuaCreateTable;
 late js.JSFunction _riveLuaRemove;
 late js.JSFunction _riveLuaSetMetaTable;
@@ -101,35 +116,36 @@ late js.JSFunction _riveLuaEqual;
 late js.JSFunction _riveLuaLessThan;
 late js.JSFunction _riveLuaWhere;
 late js.JSFunction _riveLuaSetExecutionTimeout;
+late js.JSFunction _riveLuaSetPropertyOwnerTag;
+late js.JSFunction _riveLuaDisposeOrphanProperties;
 late js.JSFunction _riveLuaGetExecutionTimeout;
+late js.JSFunction _riveLuaBudgetExceeded;
 late js.JSFunction _riveLuaSetGeneratorRef;
 late js.JSFunction _riveLuaGetGeneratorRef;
 late js.JSFunction _riveLuaClearGeneratorRefs;
 late js.JSFunction _riveLuaPushBlob;
 late js.JSFunction _riveLuaPushAudioSource;
-late js.JSFunction _riveLuaEnableDrawCanvasPhase;
-late js.JSFunction _riveLuaDisableDrawCanvasPhase;
-late js.JSFunction _riveLuaAdvanceDetachedViewModels;
 late js.JSFunction _riveLuaPushShader;
 late js.JSFunction _riveLuaPushGPUFeatures;
 late js.JSFunction _riveLuaPushCanvas;
 late js.JSFunction _riveLuaPushGPUCanvas;
-late js.JSFunction _riveGPUBeginFrame;
-late js.JSFunction _riveGPUEndFrame;
 late js.JSFunction _riveLuaStopPlayback;
 late js.JSFunction _riveLuaStartPlayback;
 late js.JSFunction _riveLuaDecodeImage;
+late js.JSFunction _riveLuaLoadImage;
 late js.JSFunction _riveLuaPollAsyncWork;
 late js.JSFunction _riveLuaHasPendingAsyncWork;
 
 bool _wasmBool(js.JSAny? value) => (value as js.JSNumber).toDartInt == 1;
 
-class LuauStateWasm extends LuauState {
+class LuauStateWasm extends LuauState implements LuauStateDiagnostics {
   static void link(js.JSObject module) {
     // These use EMSCRIPTEN_BINDINGS (no underscore) because they take
     // emscripten::val callbacks which require proper JS<->C++ marshaling
     _riveVMCreate = module['riveVMCreate'] as js.JSFunction;
     _riveVMDestroy = module['riveVMDestroy'] as js.JSFunction;
+    // Optional: older wasm builds predate this export.
+    _riveVMDisplayScaleFn = module['_riveVMDisplayScale'] as js.JSFunction?;
     _riveVMGetState = module['riveVMGetState'] as js.JSFunction;
     _riveVMAdopt = module['riveVMAdopt'] as js.JSFunction;
     _riveLuaLoad = module['_luau_load'] as js.JSFunction;
@@ -150,6 +166,16 @@ class LuauStateWasm extends LuauState {
     _riveLuaPushValue = module['_lua_pushvalue'] as js.JSFunction;
     _riveLuaPushRenderer = module['_riveLuaPushRenderer'] as js.JSFunction;
     _riveLuaPushArtboard = module['_riveLuaPushArtboard'] as js.JSFunction;
+    _riveLuaDrawArtboardToStackRenderer =
+        module['_riveLuaDrawArtboardToStackRenderer'] as js.JSFunction;
+    _riveLuaMakeTransitionLease =
+        module['_riveLuaMakeTransitionLease'] as js.JSFunction;
+    _riveLuaEndTransitionLease =
+        module['_riveLuaEndTransitionLease'] as js.JSFunction;
+    _riveLuaPushTransitionArtboard =
+        module['_riveLuaPushTransitionArtboard'] as js.JSFunction;
+    _riveLuaPushBuffer = module['riveLuaPushBuffer'] as js.JSFunction;
+    _riveLuaToBuffer = module['riveLuaToBuffer'] as js.JSFunction;
     _riveLuaPushViewModelInstanceValue =
         module['_riveLuaPushViewModelInstanceValue'] as js.JSFunction;
     _riveLuaScriptedRendererEnd =
@@ -168,6 +194,10 @@ class LuauStateWasm extends LuauState {
         module['_riveLuaPushDataContext'] as js.JSFunction;
     _riveLuaPushDataContextViewModel =
         module['_riveLuaPushDataContextViewModel'] as js.JSFunction;
+    _riveLuaPushViewModelInstance =
+        module['_riveLuaPushViewModelInstance'] as js.JSFunction?;
+    _riveLuaPushGlobalViewModelNames =
+        module['_riveLuaPushGlobalViewModelNames'] as js.JSFunction?;
     _riveLuaCreateMetaTable =
         module['_riveLuaCreateMetaTable'] as js.JSFunction;
     _riveLuaCreateViewModelInstance =
@@ -180,6 +210,7 @@ class LuauStateWasm extends LuauState {
     _riveLuaRef = module['_lua_ref'] as js.JSFunction;
     _riveLuaUnref = module['_lua_unref'] as js.JSFunction;
     _riveLuaRawGeti = module['_lua_rawgeti'] as js.JSFunction;
+    _riveLuaRawSeti = module['_lua_rawseti'] as js.JSFunction;
     _riveLuaConsole = module['riveLuaConsole'] as js.JSFunction;
     _riveLuaConsoleClear = module['_riveLuaConsoleClear'] as js.JSFunction;
     _riveLuaGC = module['_lua_gc'] as js.JSFunction;
@@ -215,6 +246,10 @@ class LuauStateWasm extends LuauState {
     _riveLuaToVector = module['_lua_tovector'] as js.JSFunction;
     _riveLuaPushPointerEvent =
         module['_riveLuaPushPointerEvent'] as js.JSFunction;
+    _riveLuaPushScrollEvent =
+        module['_riveLuaPushScrollEvent'] as js.JSFunction;
+    _riveLuaScrollEventHitResult =
+        module['_riveLuaScrollEventHitResult'] as js.JSFunction;
     _riveLuaPushPointerListenerInvocation =
         module['_riveLuaPushPointerListenerInvocation'] as js.JSFunction;
     _riveLuaPushKeyboardListenerInvocation =
@@ -240,6 +275,12 @@ class LuauStateWasm extends LuauState {
         module['_riveLuaPushScriptedGamepadInvocation'] as js.JSFunction;
     _riveLuaPointerEventHitResult =
         module['_riveLuaPointerEventHitResult'] as js.JSFunction;
+    _riveLuaKeyboardInvocationHitResult =
+        module['_riveLuaKeyboardInvocationHitResult'] as js.JSFunction;
+    _riveLuaTextInputInvocationHitResult =
+        module['_riveLuaTextInputInvocationHitResult'] as js.JSFunction;
+    _riveLuaEndListenerInvocation =
+        module['_riveLuaEndListenerInvocation'] as js.JSFunction;
     _riveLuaCreateTable = module['_lua_createtable'] as js.JSFunction;
     _riveLuaRemove = module['_lua_remove'] as js.JSFunction;
     _riveLuaSetMetaTable = module['_lua_setmetatable'] as js.JSFunction;
@@ -248,8 +289,13 @@ class LuauStateWasm extends LuauState {
     _riveLuaWhere = module['_luaL_where'] as js.JSFunction;
     _riveLuaSetExecutionTimeout =
         module['_riveLuaSetExecutionTimeout'] as js.JSFunction;
+    _riveLuaSetPropertyOwnerTag =
+        module['_riveLuaSetPropertyOwnerTag'] as js.JSFunction;
+    _riveLuaDisposeOrphanProperties =
+        module['_riveLuaDisposeOrphanProperties'] as js.JSFunction;
     _riveLuaGetExecutionTimeout =
         module['_riveLuaGetExecutionTimeout'] as js.JSFunction;
+    _riveLuaBudgetExceeded = module['_riveLuaBudgetExceeded'] as js.JSFunction;
     _riveLuaSetGeneratorRef =
         module['_riveLuaSetGeneratorRef'] as js.JSFunction;
     _riveLuaGetGeneratorRef =
@@ -259,22 +305,15 @@ class LuauStateWasm extends LuauState {
     _riveLuaPushBlob = module['_riveLuaPushBlob'] as js.JSFunction;
     _riveLuaPushAudioSource =
         module['_riveLuaPushAudioSource'] as js.JSFunction;
-    _riveLuaEnableDrawCanvasPhase =
-        module['_riveLuaEnableDrawCanvasPhase'] as js.JSFunction;
-    _riveLuaDisableDrawCanvasPhase =
-        module['_riveLuaDisableDrawCanvasPhase'] as js.JSFunction;
-    _riveLuaAdvanceDetachedViewModels =
-        module['_riveLuaAdvanceDetachedViewModels'] as js.JSFunction;
     _riveLuaPushShader = module['_riveLuaPushShader'] as js.JSFunction;
     _riveLuaPushGPUFeatures =
         module['_riveLuaPushGPUFeatures'] as js.JSFunction;
     _riveLuaPushCanvas = module['riveLuaPushCanvas'] as js.JSFunction;
     _riveLuaPushGPUCanvas = module['riveLuaPushGPUCanvas'] as js.JSFunction;
-    _riveGPUBeginFrame = module['riveGPUBeginFrame'] as js.JSFunction;
-    _riveGPUEndFrame = module['riveGPUEndFrame'] as js.JSFunction;
     _riveLuaStopPlayback = module['_riveLuaStopPlayback'] as js.JSFunction;
     _riveLuaStartPlayback = module['_riveLuaStartPlayback'] as js.JSFunction;
     _riveLuaDecodeImage = module['_riveLuaDecodeImage'] as js.JSFunction;
+    _riveLuaLoadImage = module['_riveLuaLoadImage'] as js.JSFunction;
     _riveLuaPollAsyncWork = module['_riveLuaPollAsyncWork'] as js.JSFunction;
     _riveLuaHasPendingAsyncWork =
         module['_riveLuaHasPendingAsyncWork'] as js.JSFunction;
@@ -342,6 +381,17 @@ class LuauStateWasm extends LuauState {
   bool get isDisposed => _vmIntegerPointer == 0;
 
   @override
+  void displayScale(double scale) {
+    _displayScale = scale;
+    _riveVMDisplayScaleFn?.callAsFunction(null, _vmPtr, scale.toJS);
+  }
+
+  double _displayScale = 1;
+
+  @override
+  double get currentDisplayScale => _displayScale;
+
+  @override
   void dispose() {
     _states.remove(_nativeIntegerPointer);
     // Release our reference to the VM. The VM will be destroyed when
@@ -349,6 +399,8 @@ class LuauStateWasm extends LuauState {
     _riveVMDestroy.callAsFunction(null, _vmPtr);
     _vmPtr = 0.toJS;
     _nativePtr = 0.toJS;
+    // Safe: _callback finds no state once it is out of _states.
+    _registeredFunctions.clear();
   }
 
   final List<ConsoleEntry> _bufferedEntries = [];
@@ -557,6 +609,28 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
+  int pushViewModelInstance(InternalViewModelInstance instance) {
+    final fn = _riveLuaPushViewModelInstance;
+    if (fn == null) {
+      return 0;
+    }
+    final ptr = (instance as WebRiveInternalViewModelInstance).pointer;
+    return (fn.callAsFunction(null, _nativePtr, ptr.toJS) as js.JSNumber)
+        .toDartInt;
+  }
+
+  @override
+  int pushGlobalViewModelNames(File file) {
+    final fn = _riveLuaPushGlobalViewModelNames;
+    if (fn == null) {
+      return 0;
+    }
+    final ptr = (file as WebRiveFile).pointer;
+    return (fn.callAsFunction(null, _nativePtr, ptr.toJS) as js.JSNumber)
+        .toDartInt;
+  }
+
+  @override
   void createMetaTable(String name) => RiveWasm.toNativeString(
         name,
         (valuePointer) => _riveLuaCreateMetaTable.callAsFunction(
@@ -602,6 +676,9 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
+  int get retainedFunctionCount => _registeredFunctions.length;
+
+  @override
   void pushFunction(LuauFunction t, {String debugName = 'unknown'}) =>
       RiveWasm.toNativeString(debugName, (debugNamePointer) {
         _registeredFunctions.add(t);
@@ -637,6 +714,45 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
+  void drawArtboardToStackRenderer(
+    int rendererIndex,
+    covariant WebRiveArtboard artboard,
+    Mat2D worldTransform,
+  ) {
+    _riveLuaDrawArtboardToStackRenderer.callAsFunctionEx(
+      null,
+      _nativePtr,
+      rendererIndex.toJS,
+      artboard.pointer.toJS,
+      worldTransform[0].toJS,
+      worldTransform[1].toJS,
+      worldTransform[2].toJS,
+      worldTransform[3].toJS,
+      worldTransform[4].toJS,
+      worldTransform[5].toJS,
+    );
+  }
+
+  @override
+  TransitionLease makeTransitionLease() => WebTransitionLease(
+        (_riveLuaMakeTransitionLease.callAsFunction(null) as js.JSNumber)
+            .toDartInt,
+      );
+
+  @override
+  void pushTransitionArtboard(
+    TransitionLease lease,
+    covariant WebRiveArtboard artboard,
+  ) {
+    _riveLuaPushTransitionArtboard.callAsFunction(
+      null,
+      _nativePtr,
+      (lease as WebTransitionLease).pointer.toJS,
+      artboard.pointer.toJS,
+    );
+  }
+
+  @override
   void pushArtboard(
     covariant WebRiveArtboard artboard,
     covariant WebRiveDataContext? dataContext,
@@ -648,6 +764,22 @@ class LuauStateWasm extends LuauState {
       artboard.pointer.toJS,
       pointer,
     );
+  }
+
+  @override
+  void pushBuffer(Uint8List bytes) {
+    _riveLuaPushBuffer.callAsFunction(null, _nativePtr, bytes.toJS);
+  }
+
+  @override
+  Uint8List? bufferAt(int index) {
+    final result =
+        _riveLuaToBuffer.callAsFunction(null, _nativePtr, index.toJS);
+    if (result == null || result.isNull) {
+      return null;
+    }
+    // The returned Uint8Array views wasm memory; copy before it moves.
+    return Uint8List.fromList((result as js.JSUint8Array).toDart);
   }
 
   @override
@@ -722,6 +854,10 @@ class LuauStateWasm extends LuauState {
       (_riveLuaToUnsigned.callAsFunction(null, _nativePtr, index.toJS, 0.toJS)
               as js.JSNumber)
           .toDartInt;
+
+  @override
+  void rawSeti(int idx, int n) =>
+      _riveLuaRawSeti.callAsFunction(null, _nativePtr, idx.toJS, n.toJS);
 
   @override
   LuauType rawGeti(int idx, int n) {
@@ -833,78 +969,119 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
-  PointerEvent pushPointerEvent(int id, Vec2D position) => PointerEventWeb(
-        _riveLuaPushPointerEvent.callAsFunction(
+  PointerEvent pushPointerEvent(int id, Vec2D position,
+          {int hitType = -1, double timeStamp = 0}) =>
+      PointerEventWeb(
+        _riveLuaPushPointerEvent.callAsFunctionEx(
           null,
           _nativePtr,
           id.toJS,
           position.x.toJS,
           position.y.toJS,
+          hitType.toJS,
+          timeStamp.toJS,
         ) as js.JSNumber,
       );
 
   @override
-  void pushPointerListenerInvocation(int id, Vec2D position,
-      Vec2D previousPosition, int listenerType, double timeStamp) {
-    _riveLuaPushPointerListenerInvocation.callAsFunctionEx(
-      null,
-      _nativePtr,
-      id.toJS,
-      position.x.toJS,
-      position.y.toJS,
-      previousPosition.x.toJS,
-      previousPosition.y.toJS,
-      listenerType.toJS,
-      timeStamp.toJS,
+  ScriptScrollEvent pushScrollEvent(int id, Vec2D position, ScrollEvent event,
+          {double timeStamp = 0}) =>
+      ScriptScrollEventWeb(
+        _riveLuaPushScrollEvent.callAsFunctionEx(
+          null,
+          _nativePtr,
+          id.toJS,
+          position.x.toJS,
+          position.y.toJS,
+          event.delta.x.toJS,
+          event.delta.y.toJS,
+          event.phase.index.toJS,
+          event.precise.toJS,
+          timeStamp.toJS,
+        ) as js.JSNumber,
+      );
+
+  @override
+  ScriptedListenerInvocation pushPointerListenerInvocation(int id,
+      Vec2D position, Vec2D previousPosition, int listenerType,
+      double timeStamp) {
+    final statePtr = _nativePtr;
+    return ScriptedListenerInvocationWeb(
+      statePtr,
+      _riveLuaPushPointerListenerInvocation.callAsFunctionEx(
+        null,
+        statePtr,
+        id.toJS,
+        position.x.toJS,
+        position.y.toJS,
+        previousPosition.x.toJS,
+        previousPosition.y.toJS,
+        listenerType.toJS,
+        timeStamp.toJS,
+      ) as js.JSAny,
     );
   }
 
   @override
-  void pushKeyboardListenerInvocation(
+  ScriptedListenerInvocation pushKeyboardListenerInvocation(
       int key, int modifiers, bool isPressed, bool isRepeat) {
-    _riveLuaPushKeyboardListenerInvocation.callAsFunctionEx(
-      null,
-      _nativePtr,
-      key.toJS,
-      modifiers.toJS,
-      (isPressed ? 1 : 0).toJS,
-      (isRepeat ? 1 : 0).toJS,
+    final statePtr = _nativePtr;
+    return ScriptedListenerInvocationWeb(
+      statePtr,
+      _riveLuaPushKeyboardListenerInvocation.callAsFunctionEx(
+        null,
+        statePtr,
+        key.toJS,
+        modifiers.toJS,
+        (isPressed ? 1 : 0).toJS,
+        (isRepeat ? 1 : 0).toJS,
+      ) as js.JSAny,
     );
   }
 
   @override
-  void pushScriptedKeyboardInvocation(
+  ScriptedInputEvent pushScriptedKeyboardInvocation(
       int key, int modifiers, bool isPressed, bool isRepeat) {
-    _riveLuaPushScriptedKeyboardInvocation.callAsFunctionEx(
-      null,
-      _nativePtr,
-      key.toJS,
-      modifiers.toJS,
-      (isPressed ? 1 : 0).toJS,
-      (isRepeat ? 1 : 0).toJS,
-    );
-  }
-
-  @override
-  void pushTextInputListenerInvocation(String text) {
-    RiveWasm.toNativeString(text, (textPointer) {
-      _riveLuaPushTextInputListenerInvocation.callAsFunction(
+    return ScriptedInputEventWeb(
+      _riveLuaPushScriptedKeyboardInvocation.callAsFunctionEx(
         null,
         _nativePtr,
-        textPointer,
-      );
-    });
+        key.toJS,
+        modifiers.toJS,
+        (isPressed ? 1 : 0).toJS,
+        (isRepeat ? 1 : 0).toJS,
+      ) as js.JSAny,
+      _riveLuaKeyboardInvocationHitResult,
+    );
   }
 
   @override
-  void pushScriptedTextInputInvocation(String text) {
-    RiveWasm.toNativeString(text, (textPointer) {
-      _riveLuaPushScriptedTextInputInvocation.callAsFunction(
-        null,
-        _nativePtr,
-        textPointer,
-      );
-    });
+  ScriptedListenerInvocation pushTextInputListenerInvocation(String text) {
+    final statePtr = _nativePtr;
+    return ScriptedListenerInvocationWeb(
+      statePtr,
+      RiveWasm.toNativeString(text, (textPointer) {
+        return _riveLuaPushTextInputListenerInvocation.callAsFunction(
+          null,
+          statePtr,
+          textPointer,
+        ) as js.JSAny;
+      }),
+    );
+  }
+
+  @override
+  ScriptedInputEvent pushScriptedTextInputInvocation(String text) {
+    return ScriptedInputEventWeb(
+      RiveWasm.toNativeString(text, (textPointer) {
+        return _riveLuaPushScriptedTextInputInvocation.callAsFunction(
+          null,
+          _nativePtr,
+          textPointer,
+        ) as js.JSAny;
+      }),
+      _riveLuaTextInputInvocationHitResult,
+    );
   }
 
   @override
@@ -1117,16 +1294,6 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
-  void gpuBeginFrame() {
-    _riveGPUBeginFrame.callAsFunction(null, _nativePtr);
-  }
-
-  @override
-  void gpuEndFrame() {
-    _riveGPUEndFrame.callAsFunction(null, _nativePtr);
-  }
-
-  @override
   RenderPath? renderPath(ScriptedPath scriptedPath, RenderPath path) {
     final riveFactory = (path as WebRenderPath).riveFactory;
     final renderPathPointer = (_riveLuaRenderPath.callAsFunction(
@@ -1134,6 +1301,10 @@ class LuauStateWasm extends LuauState {
       _nativePtr,
       (scriptedPath as ScriptedPathWasm).pointer,
     ) as js.JSNumber);
+    // pathAt() yields nullptr for anything that isn't a Path/PathData.
+    if (renderPathPointer.toDartInt == 0) {
+      return null;
+    }
     final webRenderPath = WebRenderPath.fromPointer(
       riveFactory,
       renderPathPointer,
@@ -1146,10 +1317,22 @@ class LuauStateWasm extends LuauState {
       .callAsFunction(null, _nativePtr, timeoutMs.toJS);
 
   @override
+  void setPropertyOwnerTag(int tag) =>
+      _riveLuaSetPropertyOwnerTag.callAsFunction(null, _nativePtr, tag.toJS);
+
+  @override
+  void disposeOrphanProperties(int tag) => _riveLuaDisposeOrphanProperties
+      .callAsFunction(null, _nativePtr, tag.toJS);
+
+  @override
   int getExecutionTimeout() =>
       (_riveLuaGetExecutionTimeout.callAsFunction(null, _nativePtr)
               as js.JSNumber)
           .toDartInt;
+
+  @override
+  bool get budgetExceeded =>
+      _wasmBool(_riveLuaBudgetExceeded.callAsFunction(null, _nativePtr));
 
   @override
   void setGeneratorRef(int assetId, int ref) => _riveLuaSetGeneratorRef
@@ -1191,21 +1374,6 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
-  void enableDrawCanvasPhase() {
-    _riveLuaEnableDrawCanvasPhase.callAsFunction(null, _nativePtr);
-  }
-
-  @override
-  void disableDrawCanvasPhase() {
-    _riveLuaDisableDrawCanvasPhase.callAsFunction(null, _nativePtr);
-  }
-
-  @override
-  void advanceDetachedViewModels() {
-    _riveLuaAdvanceDetachedViewModels.callAsFunction(null, _nativePtr);
-  }
-
-  @override
   int pushShader(String name) {
     return RiveWasm.toNativeString(name, (namePointer) {
       return (_riveLuaPushShader.callAsFunction(null, _nativePtr, namePointer)
@@ -1228,6 +1396,12 @@ class LuauStateWasm extends LuauState {
   }
 
   @override
+  int loadImage() {
+    return (_riveLuaLoadImage.callAsFunction(null, _nativePtr) as js.JSNumber)
+        .toDartInt;
+  }
+
+  @override
   int pollAsyncWork({int maxCallbacks = 16}) {
     return (_riveLuaPollAsyncWork.callAsFunction(
             null, _nativePtr, maxCallbacks.toJS) as js.JSNumber)
@@ -1246,6 +1420,23 @@ class LuauStateWasm extends LuauState {
   @override
   void startPlayback() {
     _riveLuaStartPlayback.callAsFunction(null, _nativePtr);
+  }
+}
+
+class WebTransitionLease extends TransitionLease {
+  int pointer;
+  WebTransitionLease(this.pointer);
+
+  @override
+  bool get ended => pointer == 0;
+
+  @override
+  void end() {
+    if (pointer == 0) {
+      return;
+    }
+    _riveLuaEndTransitionLease.callAsFunction(null, pointer.toJS);
+    pointer = 0;
   }
 }
 
@@ -1282,6 +1473,45 @@ class PointerEventWeb extends PointerEvent {
   HitResult get hitResult =>
       HitResult.values[(_riveLuaPointerEventHitResult.callAsFunction(
         null,
+        pointer,
+      ) as js.JSNumber)
+          .toDartInt];
+}
+
+class ScriptScrollEventWeb extends ScriptScrollEvent {
+  final js.JSAny pointer;
+  ScriptScrollEventWeb(this.pointer);
+  @override
+  HitResult get hitResult =>
+      HitResult.values[(_riveLuaScrollEventHitResult.callAsFunction(
+        null,
+        pointer,
+      ) as js.JSNumber)
+          .toDartInt];
+}
+
+class ScriptedInputEventWeb extends ScriptedInputEvent {
+  final js.JSAny pointer;
+  final js.JSFunction _readHitResult;
+  ScriptedInputEventWeb(this.pointer, this._readHitResult);
+  @override
+  HitResult get hitResult =>
+      HitResult.values[(_readHitResult.callAsFunction(
+        null,
+        pointer,
+      ) as js.JSNumber)
+          .toDartInt];
+}
+
+class ScriptedListenerInvocationWeb extends ScriptedListenerInvocation {
+  final js.JSAny state;
+  final js.JSAny pointer;
+  ScriptedListenerInvocationWeb(this.state, this.pointer);
+  @override
+  HitResult endDispatch() =>
+      HitResult.values[(_riveLuaEndListenerInvocation.callAsFunction(
+        null,
+        state,
         pointer,
       ) as js.JSNumber)
           .toDartInt];

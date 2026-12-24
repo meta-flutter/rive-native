@@ -10,6 +10,13 @@ USE_ASAN = false  # ASAN disabled (release libs in debug mode)
 Pod::Spec.new do |s|
   rive_build_type = USE_ASAN ? "debug" : "release"
   asan_flag = USE_ASAN ? "-fsanitize=address " : ""
+  # WAMR runs a .riv's AnimaScript modules, and is built only where
+  # --scripting_vm asks for it: the editor does, a plain runtime build does
+  # not. Named unconditionally it is a link error for everyone who does not
+  # build it, so it is named when it is there.
+  wamr_flag =
+    File.exist?("#{__dir__}/../native/build/macosx/bin/#{rive_build_type}/libwamr.a") ?
+      " -lwamr" : ""
 
   s.name = "rive_native"
   s.version = "0.0.1"
@@ -25,14 +32,15 @@ Rive Flutter's native macOS plugin
   # Use same source files as SPM package
   s.source_files = "rive_native/Sources/rive_native/**/*.{h,mm,swift}"
   s.public_header_files = "rive_native/Sources/rive_native/include/**/*.h"
+  s.resource_bundles = { "rive_native_privacy" => ["Resources/PrivacyInfo.xcprivacy"] }
   s.dependency "FlutterMacOS"
 
-  s.platform = :osx, "10.11"
+  s.platform = :osx, "11.0"
   # Using unconditional settings ensures this works with custom schemes/flavors
   # (e.g., Prod-debug, Staging-release). See: https://github.com/rive-app/rive-flutter/issues/594
   s.pod_target_xcconfig = { "USER_HEADER_SEARCH_PATHS" => '"$(PODS_TARGET_SRCROOT)/../native/include"',
                             "LIBRARY_SEARCH_PATHS" => "\"$(PODS_TARGET_SRCROOT)/../native/build/macosx/bin/#{rive_build_type}\"",
-                            "OTHER_LDFLAGS" => "#{asan_flag}-Wl,-force_load,$(PODS_TARGET_SRCROOT)/../native/build/macosx/bin/#{rive_build_type}/librive_native.a -lrive -lrive_pls_renderer -lrive_yoga -lrive_harfbuzz -lrive_sheenbidi -lrive_decoders -llibpng -lzlib -llibjpeg -llibwebp -lrive_scripting_workspace -lspirv_cross -lluau_vm -lluau_compiler -lluau_analyzer -lrust_ffi -lminiaudio -lbrotli -lrive_pathops",
+                            "OTHER_LDFLAGS" => "#{asan_flag}-Wl,-force_load,$(PODS_TARGET_SRCROOT)/../native/build/macosx/bin/#{rive_build_type}/librive_native.a -lrive -lrive_pls_renderer -lrive_yoga -lrive_harfbuzz -lrive_sheenbidi -lrive_decoders -llibpng -lzlib -llibjpeg -llibwebp -lrive_scripting_workspace -lrasc_front#{wamr_flag} -lspirv_cross -lluau_vm -lluau_compiler -lluau_analyzer -lrust_ffi -lminiaudio -lbrotli -lrive_pathops -lrml -lrive_codec",
                             "OTHER_CFLAGS" => USE_ASAN ? "-fsanitize=address" : "",
                             "CLANG_CXX_LANGUAGE_STANDARD" => "c++17",
                             "CLANG_CXX_LIBRARY" => "libc++" }
@@ -58,6 +66,12 @@ Rive Flutter's native macOS plugin
     GENERATED_XCCONFIG="${SRCROOT}/../Flutter/ephemeral/Flutter-Generated.xcconfig"
     if [ -f "$GENERATED_XCCONFIG" ]; then
       FLUTTER_ROOT=$(grep FLUTTER_ROOT "$GENERATED_XCCONFIG" | cut -d '=' -f2 | tr -d '[:space:]')
+      # Xcode runs this from Pods/, but `dart run` resolves the app's packages
+      # from its working directory.
+      FLUTTER_APPLICATION_PATH=$(sed -n 's/^FLUTTER_APPLICATION_PATH=//p' "$GENERATED_XCCONFIG")
+      if [ -d "$FLUTTER_APPLICATION_PATH" ]; then
+        cd "$FLUTTER_APPLICATION_PATH"
+      fi
     fi
 
     if [ -n "$FLUTTER_ROOT" ] && [ -x "$FLUTTER_ROOT/bin/dart" ]; then

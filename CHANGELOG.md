@@ -1,3 +1,179 @@
+## 0.2.0
+
+- Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.
+
+### Changes
+
+- Android: adds an experimental Vulkan backend for the Rive renderer. Opt in with `RiveNative.init(androidBackend: RiveAndroidRenderBackend.vulkan)` before using Rive; the first `init` call decides the backend. It needs API 29 or higher, and devices that cannot run it fall back to OpenGL ES, which stays the default. `RiveNative.instance.androidRenderBackend` reports which one runs.
+- `Factory.makeImageFromUiImage` makes a `RenderImage` from a `dart:ui` `Image` the app already holds, for example one from an `ImageProvider`, without encoding it to PNG and decoding it again. `Factory.flutter` draws that image directly and `Factory.rive` copies its pixels. See [#680](https://github.com/rive-app/rive-flutter/issues/680).
+- Plays Opus audio in Rive files. `AudioFormat.opus` is new.
+- A drag listener or script can lock the pointer on macOS, Windows, Linux and web. Rive hides the cursor, holds it in place and moves the drag by how far the mouse goes. Set `PointerLockPlatform.instance` to lock it on other platforms.
+- With nested scroll views, one view takes a drag and keeps it until the pointer lifts. Across axes, the first view past its threshold wins. On the same axis, the innermost view that can still move wins, and a view already at its end leaves the drag to the one around it.
+- Web: `Factory.rive` uses WebGL pixel local storage only on Apple silicon Macs and renders with MSAA everywhere else.
+
+### Performance
+
+- Every platform but web: `File.decode`, `Factory.rive.decodeImage`, `Font.decode` and `AudioEngine.loadSource` copy their bytes to native memory in one block instead of one byte at a time.
+- `Factory.flutter` frees an image's memory as soon as Rive stops using it, instead of when Dart garbage collects it.
+
+### Fixes
+
+- `ViewModel.properties` and `ViewModelInstance.properties` list font and blob properties as the new `DataType.font` and `DataType.blob`. They threw a `RangeError`.
+
+## 0.2.0-dev.6
+
+- Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.
+
+### Changes
+
+- Breaking: macOS apps that use Swift Package Manager need a deployment target of macOS 11 or later, which Rive's macOS libraries already required. Flutter 3.47 and later raise it for you. With earlier versions, set the Runner target's macOS Deployment Target to 11.0.
+- Breaking: apps that use CocoaPods need a deployment target of iOS 13 or macOS 11 or later, which Rive's libraries already required. Flutter raises it for you from 3.35 on iOS and from 3.47 on macOS. With earlier versions, set `platform :ios, '13.0'` or `platform :osx, '11.0'` in the Podfile, and the Runner target's Deployment Target to match.
+- Breaking: on web, `RenderTexture.shouldRecordDeferredFrame` is removed. `canAcceptDeferredFrame` answers the same question.
+
+### Performance
+
+- Web: when the GPU is slower than the display, the deferred render worker draws every frame it can. It used to wait a whole number of refreshes between frames, which drew fewer than rendering without the worker.
+- Web: looking up properties, state machines and text runs by name, and reading and setting string values and text, are faster.
+
+### Fixes
+
+- iOS/macOS: apps that use Swift Package Manager load Rive files after Xcode archives them for TestFlight, the App Store or distribution. The archive strip removed the symbols Rive looks up at runtime, and loading failed with `Failed to lookup symbol` for `loadRiveFile`, `init` or `makeFlutterFactory`. Setting the app's Strip Style to Non-Global Symbols is no longer needed. See [#617](https://github.com/rive-app/rive-flutter/issues/617) and [#641](https://github.com/rive-app/rive-flutter/issues/641).
+- iOS, macOS and Windows: when a Rive scene renders slower than the display refreshes, Rive skips frames until it catches up. It used to block the UI thread, which froze gestures and other Flutter animations along with it. See [#676](https://github.com/rive-app/rive-flutter/issues/676).
+- Windows: `Factory.rive` works in apps whose engine has no implicit view, such as multi-window apps, on Flutter 3.47 and later. `RiveNative.init()` returned `RiveRendererUnavailable` with "Rive failed to find a Flutter View." See [#629](https://github.com/rive-app/rive-flutter/issues/629).
+- iOS/macOS (CocoaPods): builds that download the native libraries no longer fail with `Could not find a file named "pubspec.yaml" in ".../ios/Pods"` on Flutter 3.32 to 3.47. See [#566](https://github.com/rive-app/rive-flutter/issues/566).
+- Windows, Linux and Android: setup downloads Rive's native libraries again when their folder in the package is missing or empty, instead of reporting them as already present. Windows builds failed with `LNK1181` on `rive_native.lib`, Linux builds failed to link, and Android built the app without them. See [#566](https://github.com/rive-app/rive-flutter/issues/566).
+- iOS/macOS: Rive looks up its native functions in its own framework, so a function of the same name in the app or in another library no longer runs in place of Rive's. See [#618](https://github.com/rive-app/rive-flutter/issues/618).
+- Android, Linux, and iOS/macOS with CocoaPods: Rive's native library no longer exports Rive's internals or the C libraries it bundles, such as libwebp, libpng, HarfBuzz and miniaudio, so their names no longer clash with the same names in the app or in another library. See [#618](https://github.com/rive-app/rive-flutter/issues/618).
+- Web: with `Factory.flutter`, the time to draw each shape no longer grows with the number of shapes alive, which made large scenes slow. See [#678](https://github.com/rive-app/rive-flutter/issues/678).
+- `Factory.flutter`: memory no longer grows while content animates.
+- iOS/macOS: with `Factory.rive`, a mesh whose vertices change every frame no longer draws with a later frame's vertices when the GPU falls behind.
+- Web: on Mali GPUs, `Factory.rive` renders with MSAA instead of WebGL pixel local storage, which loses writes and freezes the device on some Mali drivers.
+- Web: a trackpad swipe into the end of a Rive scroll view bounces back once the swipe's momentum starts. It stretched past the edge until the momentum ended.
+- `File.decode`, `File.asset`, `File.url` and `File.path` throw the init failure's `StateError` with either factory. After a failed `init()`, reading `Factory.flutter` threw `LateInitializationError: Field 'makeFlutterFactory' has not been initialized` on web. On native platforms without the library, `Factory.flutter` threw an `ArgumentError`, and so did `Factory.rive` on Android.
+- Web: `Factory.flutter` can be passed to `File.decode`, `File.asset` and `File.url` before `init()` has completed. It threw the same `LateInitializationError`.
+- iOS/macOS: Rive's frameworks for Swift Package Manager and CocoaPods ship a privacy manifest that declares the required-reason APIs they call, `mach_absolute_time` and `fstat`.
+
+## 0.2.0-dev.5
+
+- Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.
+
+### Changes
+
+- Breaking: `RiveNative.init()` returns a `RiveNativeInit` instead of a `bool`, on every platform. `RiveNativeReady` means Rive is ready. `RiveRendererUnavailable` means the device has no Rive renderer, so use `Factory.flutter`; its `reason` says why. `RiveNativeInitFailed` carries a `message` with the cause and fix, and the `error` and `stackTrace` behind it. `init()` never throws, a call after a failure tries again, and ignoring the result is an analyzer warning. Under `flutter test`, the published native libraries report `RiveRendererUnavailable`.
+- `File.decode`, `File.asset`, `File.url` and `File.path` throw a `StateError` with that message when `init()` failed. They used to decode against a runtime that never started.
+
+### Fixes
+
+- macOS, Windows: apps with several Flutter windows no longer crash when more than one window shows `Factory.rive` content.
+- Windows: closing one of several Flutter windows no longer frees the Rive renderer state the others still draw with.
+- Web: `StateMachine.inputs` and `StateMachine.inputAt` work in apps built with `--wasm`. They returned an empty list and `null`. See [#593](https://github.com/rive-app/rive-flutter/issues/593).
+- Web: a still artboard redraws when its images finish decoding. It used to show without them until something else changed it. Adds `RenderTexture.imageDecoded` for code that drives its own texture.
+- Web: an image drawn by more than one widget with `Factory.rive`, such as one from `Factory.rive.decodeImage`, uploads to the GPU once per widget instead of on every draw, which dropped frames while the widgets animated. See [#652](https://github.com/rive-app/rive-flutter/issues/652).
+- Web: large paths and gradients with many stops no longer fail with a detached `ArrayBuffer` error when building them grows Rive's memory.
+- `RenderPath.commands` returns its own path's commands when another path's commands are read before the loop ends. On web it also keeps working when Rive's memory grows mid-loop.
+- Android: supports Flutter's built-in Kotlin on Android Gradle Plugin 9. Builds with `android.builtInKotlin=true` no longer fail, and Flutter's "plugins that apply Kotlin Gradle Plugin (KGP)" warning no longer lists `rive_native`. See [#639](https://github.com/rive-app/rive-flutter/issues/639).
+- Android: removing a Rive widget no longer blocks the UI until Rive finishes the rendering already queued. While a script compiled its shaders for the first time, that froze the app for seconds. See [#661](https://github.com/rive-app/rive-flutter/issues/661).
+- Web: apps built with `--wasm` can read the values of `File.enums`, which threw a type error. Looking up view model properties, state machines or text runs by name, setting string and enum values, and typing into Rive text inputs keep working after Rive's memory grows. They failed with a detached `ArrayBuffer` error once enough files had loaded. Thanks [rydmike](https://github.com/rydmike) for the diagnosis and fix. See [#670](https://github.com/rive-app/rive-flutter/issues/670).
+- Web: the `LayoutStyle` getters that return a `LayoutValue`, such as `flexBasis`, `getMargin` and `getGap`, return the value that was set. They threw `NoSuchMethodError`.
+- Web, `Factory.flutter`: content that Rive fades as a group, such as an artboard list item or a scripted drawable with an opacity below 1, draws faded. It drew at full opacity.
+- Web: `File.enums` returns an empty list after `dispose()`, as on native. It threw a `TypeError`.
+- Web, `--wasm`: `ArtboardPaintSource.updateDataBinds` and `RenderPaint.modulatedArtboard` return their result. They threw `JS value is not a boolean`.
+- Web: `RiveNative.init()` no longer hangs when the browser cannot load Rive's wasm files, for example when their host is unreachable, answers with an error, or serves a page in their place. It now completes and reports the failure.
+- `RiveNative.init()` no longer hangs on every later call after the native library fails to load or the render context fails to start. It reports the failure.
+- Web: when the browser refuses a WebGL2 context, `Factory.rive.isSupported` is false and decoding with `Factory.rive` returns null, as on a native device without the Rive renderer. `isSupported` was always true and the file drew nothing.
+- Web: when the first wasm build refuses to start and the host answers the compatibility build's path with a page, the failure names the compatibility build instead of rerunning the first one.
+- Android: builds no longer fail with `sh: dart: command not found` when `dart` is not on `PATH`, as with FVM, builds started from an IDE, and CI. The setup task runs the `dart` of the Flutter SDK building the app. See [#646](https://github.com/rive-app/rive-flutter/issues/646).
+- Windows: `dart run rive_native:setup` no longer fails with `Expand-Archive : A positional parameter cannot be found` when the package path contains a space. See [#647](https://github.com/rive-app/rive-flutter/issues/647).
+- `dart run rive_native:setup` with several platforms sets up all of them. It used to stop at the first one already set up. It also restores the libraries `flutter test` loads after a `flutter clean`.
+
+## 0.2.0-dev.4
+
+- Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.
+
+### Changes
+
+- Rive widgets redraw only when the artboard changed. Pass `drawOptimization: DrawOptimization.alwaysDraw` to `RiveArtboardWidget`, `RiveFileWidget` or `RiveProceduralRenderingWidget` to redraw every advanced frame. A custom painter that draws more than its artboard calls `notifyListeners()` when that content changes, or uses `alwaysDraw`.
+- Breaking: `RenderTexturePainter` separates advancing from drawing. Implement `bool advance(double elapsedSeconds)`, which returns whether to keep advancing, and `void paint(RenderTexture texture, double devicePixelRatio, Size size)`, which only draws. Override `needsPaint` to let the render object skip frames that changed nothing.
+- Adds `Artboard.didChange`, true when the artboard changed since it was last drawn.
+- A focused text input now blurs when a primary press lands outside it, as a platform text field does.
+- Adds `PointerButton` and a `button` argument to `StateMachine.pointerDown`, `pointerUp`, `dragStart` and `dragEnd`, so listeners can match secondary and middle mouse buttons. `button` defaults to `PointerButton.primary`. `StateMachine.listensToButtonAt` reports whether a listener under a position responds to a button.
+
+### Performance
+
+- Android: opt in with `RiveNative.init(androidHardwareBuffers: true)` and, on API 29 and up, Rive draws straight into hardware buffers that Flutter samples as-is, with no surface swap or blit per frame. On a Pixel 8a showing 8 to 16 widgets this frees about one CPU core and 20 to 40 MB of graphics memory; a widget whose scale animates, which recreates its texture every frame, drops fewer frames. Off by default; devices that cannot take the path, and everything below API 29, keep the surface path.
+
+### Fixes
+
+- A view model trigger fired by a nested state machine now reaches sibling state machines bound to the same view model. It used to be cleared before they checked their transitions.
+- Windows: the app no longer hangs or crashes on exit while releasing the GPU device.
+- `RenderPath.addPath` with a disposed path no longer crashes. It adds nothing.
+- Android, OpenGL: Rive content that a script draws into a GPU canvas now renders. It came out empty, so a blur of it drew nothing, or a black band on Mali GPUs.
+- Android: the Rive Renderer releases the memory it allocated for drawing once the last Rive widget is gone.
+- Disposing a Rive widget no longer leaves its render target registered in the renderer. Over many widget lifetimes that let frames run further ahead of rendering.
+- Web: with Chrome's draft WebGL extensions enabled, content no longer stops rendering after the first frame with `GL_INVALID_OPERATION: glBlitFramebuffer: Blit feedback loop`. See [#635](https://github.com/rive-app/rive-flutter/issues/635).
+- `ArtboardWidgetRiveRenderer` disposes the internal `ArtboardWidgetPainter` wrapping `painter` when `painter` changes. Each change used to leave one wrapper undisposed, which `leak_tracker` reported as `notDisposed`. The `painter` you pass in is never disposed by the widget. See [#636](https://github.com/rive-app/rive-flutter/issues/636).
+- `Factory.flutter`: `File.decode()` no longer waits for images from unrelated `Factory.decodeImage()` calls. If one of those never completed, for example an image decode started in a widget test that has since ended, every later file decode hung. See [#658](https://github.com/rive-app/rive-flutter/issues/658).
+- iOS/macOS: Swift Package Manager no longer rejects the `rive_native` manifest with `value of type 'String' has no member 'replacingOccurrences'`, which stopped package resolution for the whole app. See [#634](https://github.com/rive-app/rive-flutter/issues/634).
+
+## 0.2.0-dev.3
+
+- Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.
+- Adds `RiveFocusWidget`: wrap a Rive widget with it and the graphic joins Flutter's keyboard focus. Tab and Shift+Tab traverse the content's focus tree and leave it at either end, arrow keys move focus by position, keys and typed characters reach the focused node (a `TextInput` can be edited), and Rive focus clears when Flutter focus leaves the widget. Content without focus nodes is never a tab stop. `StateMachinePainter` provides the state machine through the new `RiveKeyboardFocusMixin`.
+- Adds `StateMachine.hasFocusNodes` and `StateMachine.focusState` (`FocusState`: `hasFocus`, `expectsKeyboardInput`).
+- Adds `File.artboardNames`, the artboard names in file order.
+
+### Fixes
+
+- Android: multiple `RiveWidget`s no longer throttle each other or stay blank under load, and heavy Rive content no longer drags down the app's frame rate.
+- Animations keep their speed when frames are skipped under load, and no longer jump ahead when rendering pauses briefly, such as the iOS app switcher.
+- Windows: the Rive Renderer runs on GPUs limited to Direct3D feature level 11_0. Apps on that hardware used to crash on the first file load.
+- Windows: when the Rive Renderer cannot start (no GPU adapter or D3D11 device), decoding a file with `Factory.rive` returns null instead of crashing. Fall back to `Factory.flutter`.
+- Fixes a possible crash when a render texture and its deferred recording session are disposed in either order.
+
+## 0.2.0-dev.2
+
+- Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.
+
+### Data binding
+
+- Adds global view model support: `File.globalViewModelNames`, plus `StateMachine.setViewModelInstance` / `setGlobalViewModelInstance` to stage instances, `bind()` to apply them in a single rebind (unset slots get default instances), and `globalViewModelInstance(name)` to read them back. Property listeners on global instances fire on advance. Instances you create are `BindableViewModelInstance` - the only type the staging calls accept. Instances read back from bound slots are plain `ViewModelInstance` views: read, write, and listen to them, but binding one again is a compile error (and a cast throws at runtime) - create your own instance to share state.
+
+### Fixes
+
+- iOS: audio resumes when the app returns from the background. See [#563](https://github.com/rive-app/rive-flutter/issues/563).
+- Web: the deferred render worker works again on the Emscripten 4 build, which stopped exporting heap views on `Module`.
+- Web: a widget that reuses a pooled canvas no longer shows the previous widget's last frame, stretched to its own layout, until its first frame lands.
+- Semantics: screen reader actions (tap, increase, decrease, focus) now work after the animation settles and stops producing frames, matching pointer input behavior.
+- Semantics: swapping the artboard on a painter resets the semantic tree, so nodes from the previous artboard no longer collide with the new one.
+- Semantics: a node reparented out of a removed parent is no longer dropped from the accessibility tree.
+- Semantics: malformed UTF-8 in a label, value, or hint no longer aborts the whole semantics update.
+- Semantics: the semantic tree survives widget unmount/remount with a kept painter (e.g. navigating away from a route and back), instead of coming back permanently empty.
+- Semantics: children of a zero-area node are promoted into its parent instead of being dropped with it, matching the Android runtime's behavior.
+- Semantics: moving screen reader focus away from a Rive element now clears its focused state.
+- Semantics: turning the screen reader off and back on no longer crashes with a framework assert.
+
+## 0.2.0-dev.1
+
+- GPU Canvas support at runtime, enabled through deferred rendering.
+
+### Deferred rendering
+
+The Rive Renderer (`Factory.rive`) now uses deferred rendering on native platforms, and it is the only native mode. Each frame is recorded on the UI thread as a compact command stream and replayed on a dedicated render thread, so GPU work no longer blocks the UI thread. Resources made with `Factory.rive` (paths, paints, images, text) are lightweight recording proxies that resolve during replay. Rendering behavior and output are unchanged for typical `RiveWidget` / file-based usage; the changes below
+matter when migrating advanced integrations.
+
+Migrating:
+
+- All Rive calls stay on the calling (UI) thread. The command stream has a single writer per frame, so advancing or drawing from other threads is not supported.
+- **Breaking**: removes `Rive.batchAdvance` and `Rive.batchAdvanceAndRender` (and the native batch worker). Their worker threads recorded into the command stream concurrently and corrupted it. Advance and draw each state machine on the calling thread instead.
+- `RenderTexturePainter.riveFactory` names the factory the painted content was made with, so the texture attaches its recording session (a sessionless texture draws nothing on native). Defaults to `Factory.rive` override with the decoded file's `File.riveFactory` when content records elsewhere (on web this opts single-file content into the per-file session worker path), or with null when the session is managed manually.
+- One artboard instance per texture: showing the same artboard instance in two widgets leaves the later one blank, with a debug message. Create an artboard instance per widget.
+- `Factory.rive` on native resolves to the render context's recording session. `file.riveFactory == Factory.rive` still holds, and resources created directly on `Factory.rive` record and render correctly.
+- Advanced session control (manual attach/detach via `RenderTexture.useDeferredSession`, pacing, thread stats) is available through `package:rive_native/rive_deferred.dart`.
+
+### Fixes
+
+- Corrected the minimum Flutter version to 3.32.0 (Dart 3.8.0). It was declared as 3.28.0, so older Flutter versions resolved this package and then failed to compile in the semantics overlay, which has required 3.32.0 since 0.1.6. See [#643](https://github.com/rive-app/rive-flutter/issues/643).
+
 ## 0.1.11
 
 - Updates the Rive C++ runtime and renderer for the latest features, bug fixes, and performance improvements.

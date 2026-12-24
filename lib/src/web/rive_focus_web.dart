@@ -12,6 +12,8 @@ import 'package:rive_native/src/rive_native_web.dart'
 
 late js.JSFunction _makeFocusNodeSimple;
 js.JSFunction? _makeFocusNodeWasm;
+js.JSFunction? _focusNodeSetCaptureKeyInputWasm;
+js.JSFunction? _focusNodeSetCaptureTextInputWasm;
 late js.JSFunction _disposeFocusNode;
 js.JSFunction? _disposeFocusNodeWasm;
 late js.JSFunction _focusNodeSetCanFocus;
@@ -29,12 +31,17 @@ late js.JSFunction _focusNodeGetName;
 late js.JSFunction _focusNodeSetName;
 late js.JSFunction _focusNodeSetWorldBounds;
 late js.JSFunction _focusNodeClearWorldBounds;
+// Edit-time only (WITH_RIVE_TOOLS), so absent from runtime builds.
+late js.JSFunction? _focusNodeSetWorldPosition;
+late js.JSFunction? _focusNodeClearWorldPosition;
 
 late js.JSFunction _makeFocusManager;
 late js.JSFunction _disposeFocusManager;
 late js.JSFunction _focusManagerGetPrimaryFocus;
 late js.JSFunction _focusManagerSetFocus;
 late js.JSFunction _focusManagerClearFocus;
+late js.JSFunction _focusManagerPressBegan;
+late js.JSFunction _focusManagerPressEnded;
 late js.JSFunction _focusManagerHasFocus;
 late js.JSFunction _focusManagerHasPrimaryFocus;
 late js.JSFunction _focusManagerAddChild;
@@ -48,11 +55,18 @@ late js.JSFunction _focusManagerFocusUp;
 late js.JSFunction _focusManagerFocusDown;
 late js.JSFunction _focusManagerKeyInput;
 late js.JSFunction _focusManagerTextInput;
+js.JSFunction? _focusManagerSelectedText;
+js.JSFunction? _focusManagerPrimaryFocusAcceptsText;
 // These require WITH_RIVE_TOOLS (editor builds only via EMSCRIPTEN_BINDINGS)
 js.JSFunction? _focusManagerGetPrimaryFocusBounds;
 late js.JSFunction _focusManagerGetPrimaryFocusArtboard;
 late js.JSFunction _focusManagerGetPrimaryFocusImmediateArtboard;
 late js.JSFunction _focusManagerIsFocusInArtboard;
+late js.JSFunction _focusManagerRequestFocus;
+late js.JSFunction _focusManagerRequestClearFocus;
+late js.JSFunction _focusManagerRequestTraversal;
+late js.JSFunction _focusManagerProcessAllPendingFocusRequests;
+late js.JSFunction _focusManagerFinishAllPendingFocusRequests;
 late js.JSFunction _dropFocusIfFocusTargetHidden;
 js.JSFunction? _focusManagerSetFocusChangedCallback;
 js.JSFunction? _focusManagerSetScrollIntoViewCallback;
@@ -188,6 +202,51 @@ class FocusNodeWasm implements focus.FocusNode {
   }
 
   @override
+  void setWorldPosition(double x, double y) =>
+      _focusNodeSetWorldPosition?.callAsFunction(
+        null,
+        nativePtr.toJS,
+        x.toJS,
+        y.toJS,
+      );
+
+  @override
+  void clearWorldPosition() =>
+      _focusNodeClearWorldPosition?.callAsFunction(null, nativePtr.toJS);
+
+  @override
+  set onCaptureKeyInput(focus.KeyInputCallback? callback) {
+    if (nativePtr == 0 || !_hasCallbacks) {
+      return;
+    }
+    _focusNodeSetCaptureKeyInputWasm?.callAsFunction(
+      null,
+      nativePtr.toJS,
+      callback != null
+          ? ((int key, int modifiers, bool isPressed, bool isRepeat) {
+              return callback(key, modifiers, isPressed, isRepeat);
+            }).toJS
+          : null,
+    );
+  }
+
+  @override
+  set onCaptureTextInput(focus.TextInputCallback? callback) {
+    if (nativePtr == 0 || !_hasCallbacks) {
+      return;
+    }
+    _focusNodeSetCaptureTextInputWasm?.callAsFunction(
+      null,
+      nativePtr.toJS,
+      callback != null
+          ? ((String text) {
+              return callback(text);
+            }).toJS
+          : null,
+    );
+  }
+
+  @override
   void dispose() {
     if (nativePtr == 0) return;
     if (_hasCallbacks && _disposeFocusNodeWasm != null) {
@@ -287,6 +346,26 @@ class NativeFocusNodeWasmWrapper implements focus.FocusNode {
   }
 
   @override
+  void setWorldPosition(double x, double y) =>
+      _focusNodeSetWorldPosition?.callAsFunction(
+        null,
+        nativePtr.toJS,
+        x.toJS,
+        y.toJS,
+      );
+
+  @override
+  void clearWorldPosition() =>
+      _focusNodeClearWorldPosition?.callAsFunction(null, nativePtr.toJS);
+
+  /// A native FocusData's node captures through its own listeners.
+  @override
+  set onCaptureKeyInput(focus.KeyInputCallback? callback) {}
+
+  @override
+  set onCaptureTextInput(focus.TextInputCallback? callback) {}
+
+  @override
   void dispose() {
     // Do NOT call native dispose - the native FocusData owns this node
     nativePtr = 0;
@@ -334,6 +413,17 @@ class NativeFocusManagerWasmWrapper implements focus.FocusManager {
     if (nodePtr != null) {
       _focusManagerSetFocus.callAsFunction(null, nativePtr.toJS, nodePtr.toJS);
     }
+  }
+
+  @override
+  void pressBegan() {
+    _focusManagerPressBegan.callAsFunction(null, nativePtr.toJS);
+  }
+
+  @override
+  void pressEnded(double x, double y) {
+    _focusManagerPressEnded.callAsFunction(
+        null, nativePtr.toJS, x.toJS, y.toJS);
   }
 
   @override
@@ -451,6 +541,29 @@ class NativeFocusManagerWasmWrapper implements focus.FocusManager {
   }
 
   @override
+  String selectedText() {
+    final fn = _focusManagerSelectedText;
+    if (fn == null) {
+      return '';
+    }
+    final pointer =
+        (fn.callAsFunction(null, nativePtr.toJS) as js.JSNumber).toDartInt;
+    if (pointer == 0) {
+      return '';
+    }
+    return RiveWasm.toDartString(pointer, deleteNative: true);
+  }
+
+  @override
+  bool primaryFocusAcceptsText() {
+    final fn = _focusManagerPrimaryFocusAcceptsText;
+    if (fn == null) {
+      return false;
+    }
+    return _wasmBool(fn.callAsFunction(null, nativePtr.toJS));
+  }
+
+  @override
   ({double minX, double minY, double maxX, double maxY})? primaryFocusBounds() {
     final fn = _focusManagerGetPrimaryFocusBounds;
     if (fn == null) return null;
@@ -498,6 +611,48 @@ class NativeFocusManagerWasmWrapper implements focus.FocusManager {
       nativePtr.toJS,
       artboardPtr.toJS,
     ));
+  }
+
+  @override
+  void requestFocus(focus.FocusNode node) {
+    final nodePtr = _getNodePointer(node);
+    if (nodePtr != null) {
+      _focusManagerRequestFocus.callAsFunction(
+        null,
+        nativePtr.toJS,
+        nodePtr.toJS,
+      );
+    }
+  }
+
+  @override
+  void requestClearFocus() {
+    _focusManagerRequestClearFocus.callAsFunction(null, nativePtr.toJS);
+  }
+
+  @override
+  void requestTraversal(int traversalKind) {
+    _focusManagerRequestTraversal.callAsFunction(
+      null,
+      nativePtr.toJS,
+      traversalKind.toJS,
+    );
+  }
+
+  @override
+  void processAllPendingFocusRequests() {
+    _focusManagerProcessAllPendingFocusRequests.callAsFunction(
+      null,
+      nativePtr.toJS,
+    );
+  }
+
+  @override
+  void finishAllPendingFocusRequests() {
+    _focusManagerFinishAllPendingFocusRequests.callAsFunction(
+      null,
+      nativePtr.toJS,
+    );
   }
 
   @override
@@ -596,6 +751,17 @@ class FocusManagerWasm implements focus.FocusManager {
   }
 
   @override
+  void pressBegan() {
+    _focusManagerPressBegan.callAsFunction(null, nativePtr.toJS);
+  }
+
+  @override
+  void pressEnded(double x, double y) {
+    _focusManagerPressEnded.callAsFunction(
+        null, nativePtr.toJS, x.toJS, y.toJS);
+  }
+
+  @override
   void clearFocus() {
     _focusManagerClearFocus.callAsFunction(null, nativePtr.toJS);
   }
@@ -710,6 +876,29 @@ class FocusManagerWasm implements focus.FocusManager {
   }
 
   @override
+  String selectedText() {
+    final fn = _focusManagerSelectedText;
+    if (fn == null) {
+      return '';
+    }
+    final pointer =
+        (fn.callAsFunction(null, nativePtr.toJS) as js.JSNumber).toDartInt;
+    if (pointer == 0) {
+      return '';
+    }
+    return RiveWasm.toDartString(pointer, deleteNative: true);
+  }
+
+  @override
+  bool primaryFocusAcceptsText() {
+    final fn = _focusManagerPrimaryFocusAcceptsText;
+    if (fn == null) {
+      return false;
+    }
+    return _wasmBool(fn.callAsFunction(null, nativePtr.toJS));
+  }
+
+  @override
   ({double minX, double minY, double maxX, double maxY})? primaryFocusBounds() {
     final fn = _focusManagerGetPrimaryFocusBounds;
     if (fn == null) return null;
@@ -760,6 +949,48 @@ class FocusManagerWasm implements focus.FocusManager {
   }
 
   @override
+  void requestFocus(focus.FocusNode node) {
+    final nodePtr = _getNodePointer(node);
+    if (nodePtr != null) {
+      _focusManagerRequestFocus.callAsFunction(
+        null,
+        nativePtr.toJS,
+        nodePtr.toJS,
+      );
+    }
+  }
+
+  @override
+  void requestClearFocus() {
+    _focusManagerRequestClearFocus.callAsFunction(null, nativePtr.toJS);
+  }
+
+  @override
+  void requestTraversal(int traversalKind) {
+    _focusManagerRequestTraversal.callAsFunction(
+      null,
+      nativePtr.toJS,
+      traversalKind.toJS,
+    );
+  }
+
+  @override
+  void processAllPendingFocusRequests() {
+    _focusManagerProcessAllPendingFocusRequests.callAsFunction(
+      null,
+      nativePtr.toJS,
+    );
+  }
+
+  @override
+  void finishAllPendingFocusRequests() {
+    _focusManagerFinishAllPendingFocusRequests.callAsFunction(
+      null,
+      nativePtr.toJS,
+    );
+  }
+
+  @override
   int? get nativePointerAddress => nativePtr == 0 ? null : nativePtr;
 
   @override
@@ -781,6 +1012,10 @@ class FocusManagerWasm implements focus.FocusManager {
     // value_object struct) use EMSCRIPTEN_BINDINGS (no underscore).
     _makeFocusNodeSimple = module['_makeFocusNodeSimple'] as js.JSFunction;
     _makeFocusNodeWasm = module['makeFocusNodeWasm'] as js.JSFunction?;
+    _focusNodeSetCaptureKeyInputWasm =
+        module['focusNodeSetCaptureKeyInputWasm'] as js.JSFunction?;
+    _focusNodeSetCaptureTextInputWasm =
+        module['focusNodeSetCaptureTextInputWasm'] as js.JSFunction?;
     _disposeFocusNode = module['_disposeFocusNode'] as js.JSFunction;
     _disposeFocusNodeWasm = module['disposeFocusNodeWasm'] as js.JSFunction?;
     _focusNodeSetCanFocus = module['_focusNodeSetCanFocus'] as js.JSFunction;
@@ -804,6 +1039,10 @@ class FocusManagerWasm implements focus.FocusManager {
         module['_focusNodeSetWorldBounds'] as js.JSFunction;
     _focusNodeClearWorldBounds =
         module['_focusNodeClearWorldBounds'] as js.JSFunction;
+    _focusNodeSetWorldPosition =
+        module['_focusNodeSetWorldPosition'] as js.JSFunction?;
+    _focusNodeClearWorldPosition =
+        module['_focusNodeClearWorldPosition'] as js.JSFunction?;
 
     _makeFocusManager = module['_makeFocusManager'] as js.JSFunction;
     _disposeFocusManager = module['_disposeFocusManager'] as js.JSFunction;
@@ -812,6 +1051,10 @@ class FocusManagerWasm implements focus.FocusManager {
     _focusManagerSetFocus = module['_focusManagerSetFocus'] as js.JSFunction;
     _focusManagerClearFocus =
         module['_focusManagerClearFocus'] as js.JSFunction;
+    _focusManagerPressBegan =
+        module['_focusManagerPressBegan'] as js.JSFunction;
+    _focusManagerPressEnded =
+        module['_focusManagerPressEnded'] as js.JSFunction;
     _focusManagerHasFocus = module['_focusManagerHasFocus'] as js.JSFunction;
     _focusManagerHasPrimaryFocus =
         module['_focusManagerHasPrimaryFocus'] as js.JSFunction;
@@ -830,6 +1073,10 @@ class FocusManagerWasm implements focus.FocusManager {
     _focusManagerFocusDown = module['_focusManagerFocusDown'] as js.JSFunction;
     _focusManagerKeyInput = module['_focusManagerKeyInput'] as js.JSFunction;
     _focusManagerTextInput = module['_focusManagerTextInput'] as js.JSFunction;
+    _focusManagerSelectedText =
+        module['_focusManagerSelectedText'] as js.JSFunction?;
+    _focusManagerPrimaryFocusAcceptsText =
+        module['_focusManagerPrimaryFocusAcceptsText'] as js.JSFunction?;
     _focusManagerGetPrimaryFocusArtboard =
         module['_focusManagerGetPrimaryFocusArtboard'] as js.JSFunction;
     _focusManagerGetPrimaryFocusImmediateArtboard =
@@ -837,6 +1084,16 @@ class FocusManagerWasm implements focus.FocusManager {
             as js.JSFunction;
     _focusManagerIsFocusInArtboard =
         module['_focusManagerIsFocusInArtboard'] as js.JSFunction;
+    _focusManagerRequestFocus =
+        module['_focusManagerRequestFocus'] as js.JSFunction;
+    _focusManagerRequestClearFocus =
+        module['_focusManagerRequestClearFocus'] as js.JSFunction;
+    _focusManagerRequestTraversal =
+        module['_focusManagerRequestTraversal'] as js.JSFunction;
+    _focusManagerProcessAllPendingFocusRequests =
+        module['_focusManagerProcessAllPendingFocusRequests'] as js.JSFunction;
+    _focusManagerFinishAllPendingFocusRequests =
+        module['_focusManagerFinishAllPendingFocusRequests'] as js.JSFunction;
     _dropFocusIfFocusTargetHidden =
         module['_dropFocusIfFocusTargetHidden'] as js.JSFunction;
 

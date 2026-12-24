@@ -20,7 +20,15 @@ const _primaryColor = Color(0xFF57A5E0);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await rive.RiveNative.init();
+  switch (await rive.RiveNative.init()) {
+    case rive.RiveNativeReady():
+      break;
+    case rive.RiveRendererUnavailable(:final reason):
+      debugPrint('Rive renderer unavailable ($reason), using Flutter');
+      RiveExampleApp.isRiveRender = false;
+    case rive.RiveNativeInitFailed(:final message):
+      throw StateError(message);
+  }
   runApp(const MyApp());
 }
 
@@ -77,6 +85,7 @@ class _HomePageState extends State<HomePage> {
     Demo(const SemanticDemoRiveDatabindingLists(),
         "Semantic Rive Databinding Lists"),
     Demo(const ExampleBasic(), "Basic"),
+    Demo(const ExampleDeferred(), "Deferred Rendering"),
     Demo(const StabilityTest(), "Stability Test"),
     Demo(const ExampleDataBinding(), "Data Binding - Basics"),
     Demo(const ExampleDataBindingArtboards(), "Data Binding - Artboards"),

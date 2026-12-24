@@ -4,6 +4,14 @@
 #include <cstdint>
 #import <Metal/Metal.h>
 
-void preCommitCallback(id<MTLCommandBuffer>, void*, void*, void*);
+// Called before each flush command buffer commits. The plugin registers it,
+// because the runtime ships in its own framework and cannot link the plugin.
+typedef void (*RivePreCommitCallback)(
+    id<MTLCommandBuffer> commandBuffer,
+    void* nativeRenderTexture,
+    void* renderer,
+    void* textureRegistry);
+
+extern "C" void riveSetPreCommitCallback(RivePreCommitCallback callback);
 
 #endif

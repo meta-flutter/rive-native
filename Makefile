@@ -23,7 +23,7 @@ endif
 .PHONY: macos
 macos:
 	@echo "Building macOS Flutter runtime..."
-	cd native && ./build.sh release no-lto flutter-runtime $(BUILD_CLEAN)
+	cd native && ./build.sh release flutter-runtime $(BUILD_CLEAN)
 	@echo "Building macOS XCFramework..."
 	cd native && ./build_xcframework.sh macos
 	@echo "macOS build complete!"
@@ -32,9 +32,9 @@ macos:
 .PHONY: ios
 ios:
 	@echo "Building iOS device Flutter runtime..."
-	cd native && ./build.sh release ios no-lto flutter-runtime $(BUILD_CLEAN)
+	cd native && ./build.sh release ios flutter-runtime $(BUILD_CLEAN)
 	@echo "Building iOS simulator Flutter runtime..."
-	cd native && ./build.sh release ios emulator no-lto flutter-runtime $(BUILD_CLEAN)
+	cd native && ./build.sh release ios emulator flutter-runtime $(BUILD_CLEAN)
 	@echo "Building iOS XCFramework..."
 	cd native && ./build_xcframework.sh ios
 	@echo "iOS build complete!"

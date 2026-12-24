@@ -1,148 +1,270 @@
 // Common includes needed by shared helpers in both WASM and FFI paths.
 #include "rive/text/font_hb.hpp"
+#include "rive/text/text_language.hpp"
+#include "rive/data_bind/converters/string_template/string_template_format.hpp"
+#include <algorithm>
+#include <cctype>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
+
+// Formats a number like DataConverterStringTemplate does, so the editor's Dart
+// converter writes the same text as the runtime. The caller frees the result
+// with freeString.
+static char* formatTemplateNumberCopy(float value, const char* spec)
+{
+  auto text = rive::StringTemplateFormat::formatNumber(value, spec);
+  auto result = static_cast<char*>(malloc(text.size() + 1));
+  if (result != nullptr)
+  {
+    memcpy(result, text.c_str(), text.size() + 1);
+  }
+  return result;
+}
 
 // ── Shared color layer serialization ─────────────────────────────────────
 static size_t colorLayerBufferSize(
     const std::vector<rive::Font::ColorGlyphLayer>& layers)
 {
-    size_t totalSize = sizeof(uint32_t); // layerCount
-    for (const auto& layer : layers)
+  size_t totalSize = sizeof(uint32_t); // layerCount
+  for (const auto& layer : layers)
+  {
+    if (layer.paintType == rive::Font::ColorGlyphPaintType::image)
     {
-        if (layer.paintType == rive::Font::ColorGlyphPaintType::image)
-        {
-            // Image layer: paintType + 3-byte alignment + imageWidth +
-            // imageHeight +
-            //   4 floats (bearingX/Y, extentX/Y) + imageByteLength + bytes
-            // The 3-byte alignment accounts for the padding
-            // writeColorLayerBuffer inserts after the 1-byte paintType to align
-            // the next field to 4 bytes.
-            size_t layerSize = sizeof(uint8_t) + // paintType
-                               3 + // alignment padding after paintType
-                               sizeof(uint32_t) +       // imageWidth
-                               sizeof(uint32_t) +       // imageHeight
-                               4 * sizeof(float) +      // bearing/extent
-                               sizeof(uint32_t) +       // imageByteLength
-                               layer.imageBytes.size(); // image data
-            layerSize = (layerSize + 3) & ~3;           // pad to 4
-            totalSize += layerSize;
-        }
-        else
-        {
-            size_t verbCount = layer.path.verbs().size();
-            size_t pointCount = layer.path.points().size();
-            size_t layerSize = sizeof(uint8_t) +                // paintType
-                               sizeof(uint8_t) +                // useForeground
-                               sizeof(uint16_t) +               // stopCount
-                               sizeof(uint32_t) +               // color
-                               sizeof(uint16_t) +               // verbCount
-                               sizeof(uint16_t) +               // pointCount
-                               pointCount * 2 * sizeof(float) + // points
-                               verbCount;                       // verbs
-            layerSize = (layerSize + 3) & ~3;                   // pad to 4
-            if (!layer.stops.empty())
-            {
-                layerSize += layer.stops.size() * sizeof(float);    // offsets
-                layerSize += layer.stops.size() * sizeof(uint32_t); // colors
-                layerSize += 8 * sizeof(float); // gradientParams
-            }
-            totalSize += layerSize;
-        }
+      // Image layer: paintType + 3-byte alignment + imageWidth +
+      // imageHeight +
+      //   4 floats (bearingX/Y, extentX/Y) + imageByteLength + bytes
+      // The 3-byte alignment accounts for the padding
+      // writeColorLayerBuffer inserts after the 1-byte paintType to align
+      // the next field to 4 bytes.
+      size_t layerSize = sizeof(uint8_t) +  // paintType
+                         3 +                // alignment padding after paintType
+                         sizeof(uint32_t) + // imageWidth
+                         sizeof(uint32_t) + // imageHeight
+                         4 * sizeof(float) +      // bearing/extent
+                         sizeof(uint32_t) +       // imageByteLength
+                         layer.imageBytes.size(); // image data
+      layerSize = (layerSize + 3) & ~3;           // pad to 4
+      totalSize += layerSize;
     }
-    return totalSize;
+    else
+    {
+      size_t verbCount = layer.path.verbs().size();
+      size_t pointCount = layer.path.points().size();
+      size_t layerSize = sizeof(uint8_t) +                // paintType
+                         sizeof(uint8_t) +                // useForeground
+                         sizeof(uint16_t) +               // stopCount
+                         sizeof(uint32_t) +               // color
+                         sizeof(uint16_t) +               // verbCount
+                         sizeof(uint16_t) +               // pointCount
+                         pointCount * 2 * sizeof(float) + // points
+                         verbCount;                       // verbs
+      layerSize = (layerSize + 3) & ~3;                   // pad to 4
+      if (!layer.stops.empty())
+      {
+        layerSize += layer.stops.size() * sizeof(float);    // offsets
+        layerSize += layer.stops.size() * sizeof(uint32_t); // colors
+        layerSize += 8 * sizeof(float);                     // gradientParams
+      }
+      totalSize += layerSize;
+    }
+  }
+  return totalSize;
 }
 
 static uint8_t* writeColorLayerBuffer(
     const std::vector<rive::Font::ColorGlyphLayer>& layers,
     uint8_t* ptr)
 {
-    *reinterpret_cast<uint32_t*>(ptr) = (uint32_t)layers.size();
-    ptr += sizeof(uint32_t);
+  *reinterpret_cast<uint32_t*>(ptr) = (uint32_t)layers.size();
+  ptr += sizeof(uint32_t);
 
-    for (const auto& layer : layers)
+  for (const auto& layer : layers)
+  {
+    *ptr++ = (uint8_t)layer.paintType;
+
+    if (layer.paintType == rive::Font::ColorGlyphPaintType::image)
     {
-        *ptr++ = (uint8_t)layer.paintType;
-
-        if (layer.paintType == rive::Font::ColorGlyphPaintType::image)
-        {
-            // Image layer serialization.
-            while ((uintptr_t)ptr & 3)
-                *ptr++ = 0; // align to 4
-            *reinterpret_cast<uint32_t*>(ptr) = layer.imageWidth;
-            ptr += sizeof(uint32_t);
-            *reinterpret_cast<uint32_t*>(ptr) = layer.imageHeight;
-            ptr += sizeof(uint32_t);
-            *reinterpret_cast<float*>(ptr) = layer.imageBearingX;
-            ptr += sizeof(float);
-            *reinterpret_cast<float*>(ptr) = layer.imageBearingY;
-            ptr += sizeof(float);
-            *reinterpret_cast<float*>(ptr) = layer.imageExtentX;
-            ptr += sizeof(float);
-            *reinterpret_cast<float*>(ptr) = layer.imageExtentY;
-            ptr += sizeof(float);
-            *reinterpret_cast<uint32_t*>(ptr) =
-                (uint32_t)layer.imageBytes.size();
-            ptr += sizeof(uint32_t);
-            memcpy(ptr, layer.imageBytes.data(), layer.imageBytes.size());
-            ptr += layer.imageBytes.size();
-            while ((uintptr_t)ptr & 3)
-                *ptr++ = 0; // pad to 4
-        }
-        else
-        {
-            auto verbs = layer.path.verbs();
-            auto points = layer.path.points();
-
-            *ptr++ = layer.useForeground ? 1 : 0;
-            *reinterpret_cast<uint16_t*>(ptr) = (uint16_t)layer.stops.size();
-            ptr += sizeof(uint16_t);
-
-            *reinterpret_cast<uint32_t*>(ptr) = layer.color;
-            ptr += sizeof(uint32_t);
-
-            *reinterpret_cast<uint16_t*>(ptr) = (uint16_t)verbs.size();
-            ptr += sizeof(uint16_t);
-            *reinterpret_cast<uint16_t*>(ptr) = (uint16_t)points.size();
-            ptr += sizeof(uint16_t);
-
-            size_t pointsBytes = points.size() * sizeof(rive::Vec2D);
-            memcpy(ptr, points.data(), pointsBytes);
-            ptr += pointsBytes;
-
-            memcpy(ptr, verbs.data(), verbs.size());
-            ptr += verbs.size();
-
-            while ((uintptr_t)ptr & 3)
-                *ptr++ = 0; // pad to 4
-
-            if (!layer.stops.empty())
-            {
-                for (const auto& stop : layer.stops)
-                {
-                    *reinterpret_cast<float*>(ptr) = stop.offset;
-                    ptr += sizeof(float);
-                }
-                for (const auto& stop : layer.stops)
-                {
-                    *reinterpret_cast<uint32_t*>(ptr) = stop.color;
-                    ptr += sizeof(uint32_t);
-                }
-                float params[8] = {layer.x0,
-                                   layer.y0,
-                                   layer.x1,
-                                   layer.y1,
-                                   layer.r0,
-                                   layer.r1,
-                                   layer.startAngle,
-                                   layer.endAngle};
-                memcpy(ptr, params, sizeof(params));
-                ptr += sizeof(params);
-            }
-        }
+      // Image layer serialization.
+      while ((uintptr_t)ptr & 3)
+        *ptr++ = 0; // align to 4
+      *reinterpret_cast<uint32_t*>(ptr) = layer.imageWidth;
+      ptr += sizeof(uint32_t);
+      *reinterpret_cast<uint32_t*>(ptr) = layer.imageHeight;
+      ptr += sizeof(uint32_t);
+      *reinterpret_cast<float*>(ptr) = layer.imageBearingX;
+      ptr += sizeof(float);
+      *reinterpret_cast<float*>(ptr) = layer.imageBearingY;
+      ptr += sizeof(float);
+      *reinterpret_cast<float*>(ptr) = layer.imageExtentX;
+      ptr += sizeof(float);
+      *reinterpret_cast<float*>(ptr) = layer.imageExtentY;
+      ptr += sizeof(float);
+      *reinterpret_cast<uint32_t*>(ptr) = (uint32_t)layer.imageBytes.size();
+      ptr += sizeof(uint32_t);
+      memcpy(ptr, layer.imageBytes.data(), layer.imageBytes.size());
+      ptr += layer.imageBytes.size();
+      while ((uintptr_t)ptr & 3)
+        *ptr++ = 0; // pad to 4
     }
-    return ptr;
+    else
+    {
+      auto verbs = layer.path.verbs();
+      auto points = layer.path.points();
+
+      *ptr++ = layer.useForeground ? 1 : 0;
+      *reinterpret_cast<uint16_t*>(ptr) = (uint16_t)layer.stops.size();
+      ptr += sizeof(uint16_t);
+
+      *reinterpret_cast<uint32_t*>(ptr) = layer.color;
+      ptr += sizeof(uint32_t);
+
+      *reinterpret_cast<uint16_t*>(ptr) = (uint16_t)verbs.size();
+      ptr += sizeof(uint16_t);
+      *reinterpret_cast<uint16_t*>(ptr) = (uint16_t)points.size();
+      ptr += sizeof(uint16_t);
+
+      size_t pointsBytes = points.size() * sizeof(rive::Vec2D);
+      memcpy(ptr, points.data(), pointsBytes);
+      ptr += pointsBytes;
+
+      memcpy(ptr, verbs.data(), verbs.size());
+      ptr += verbs.size();
+
+      while ((uintptr_t)ptr & 3)
+        *ptr++ = 0; // pad to 4
+
+      if (!layer.stops.empty())
+      {
+        for (const auto& stop : layer.stops)
+        {
+          *reinterpret_cast<float*>(ptr) = stop.offset;
+          ptr += sizeof(float);
+        }
+        for (const auto& stop : layer.stops)
+        {
+          *reinterpret_cast<uint32_t*>(ptr) = stop.color;
+          ptr += sizeof(uint32_t);
+        }
+        float params[8] = {
+            layer.x0,
+            layer.y0,
+            layer.x1,
+            layer.y1,
+            layer.r0,
+            layer.r1,
+            layer.startAngle,
+            layer.endAngle};
+        memcpy(ptr, params, sizeof(params));
+        ptr += sizeof(params);
+      }
+    }
+  }
+  return ptr;
+}
+// ─────────────────────────────────────────────────────────────────────────
+
+// ── Shared language-aware fallback ───────────────────────────────────────
+// The language each fallback font is for, by its index in the fallback
+// fonts, as a TextLanguageId. none (or no entry) serves any language.
+static std::vector<rive::TextLanguageId> fallbackFontLanguages;
+
+// Whether a font for [fontTag] suits text in [language]: the same tag, or one
+// [language] narrows (a ja font suits ja-JP). Languages are authored as free
+// strings, so case doesn't matter and '_' separates like '-'.
+static bool languageSuits(
+    const std::string& fontTag,
+    const std::string& language)
+{
+  if (fontTag.empty() || language.size() < fontTag.size())
+  {
+    return false;
+  }
+  for (size_t i = 0; i < fontTag.size(); i++)
+  {
+    char a = fontTag[i];
+    char b = language[i];
+    if (a == '_')
+    {
+      a = '-';
+    }
+    if (b == '_')
+    {
+      b = '-';
+    }
+    if (tolower((unsigned char)a) != tolower((unsigned char)b))
+    {
+      return false;
+    }
+  }
+  return language.size() == fontTag.size() || language[fontTag.size()] == '-' ||
+         language[fontTag.size()] == '_';
+}
+
+// The fallback in [fonts] for [request]: a font for one of the text's
+// languages, the most preferred first, else the first with the glyph. Of the
+// fonts for a language, the longest tag is the closest (zh-Hant text takes a
+// zh-Hant font over a zh one, whichever was added first).
+static rive::Font* pickFallbackForRequest(
+    const std::vector<rive::Font*>& fonts,
+    const rive::Font::FallbackRequest& request)
+{
+  size_t tagged = std::min(fonts.size(), fallbackFontLanguages.size());
+  for (const std::string& language : request.languages)
+  {
+    rive::Font* closest = nullptr;
+    size_t closestLength = 0;
+    for (size_t i = 0; i < tagged; i++)
+    {
+      const std::string& fontTag = rive::TextLanguages::tag(
+          fallbackFontLanguages[i]);
+      if (fontTag.size() > closestLength && languageSuits(fontTag, language) &&
+          static_cast<HBFont*>(fonts[i])->hasGlyph(request.missing))
+      {
+        closest = fonts[i];
+        closestLength = fontTag.size();
+      }
+    }
+    if (closest != nullptr)
+    {
+      return closest;
+    }
+  }
+  for (rive::Font* font : fonts)
+  {
+    if (static_cast<HBFont*>(font)->hasGlyph(request.missing))
+    {
+      return font;
+    }
+  }
+  return nullptr;
+}
+
+static void setSystemLanguagesFrom(std::vector<std::string>& languages)
+{
+  rive::TextLanguages::setSystemLanguages(languages);
+}
+
+// Underline/strikeout metrics at a font size of 1, as Font::LineMetrics
+// stores them (positions are the top of the stroke, y down).
+struct FontDecorationMetrics
+{
+  float underlinePosition;
+  float underlineThickness;
+  float strikeoutPosition;
+  float strikeoutThickness;
+};
+
+static FontDecorationMetrics decorationMetricsOf(const rive::Font* font)
+{
+  const rive::Font::LineMetrics& metrics = font->lineMetrics();
+  return {
+      metrics.underlinePosition,
+      metrics.underlineThickness,
+      metrics.strikeoutPosition,
+      metrics.strikeoutThickness};
 }
 // ─────────────────────────────────────────────────────────────────────────
 
@@ -161,204 +283,236 @@ using WasmPtr = uint32_t;
 
 WasmPtr makeFont(emscripten::val byteArray)
 {
-    std::vector<unsigned char> bytes;
+  std::vector<unsigned char> bytes;
 
-    const auto l = byteArray["byteLength"].as<unsigned>();
-    bytes.resize(l);
+  const auto l = byteArray["byteLength"].as<unsigned>();
+  bytes.resize(l);
 
-    emscripten::val memoryView{emscripten::typed_memory_view(l, bytes.data())};
-    memoryView.call<void>("set", byteArray);
-    auto result = HBFont::Decode(bytes);
-    if (result)
-    {
-        return (WasmPtr)result.release();
-    }
-    return (WasmPtr) nullptr;
+  emscripten::val memoryView{emscripten::typed_memory_view(l, bytes.data())};
+  memoryView.call<void>("set", byteArray);
+  auto result = HBFont::Decode(bytes);
+  if (result)
+  {
+    return (WasmPtr)result.release();
+  }
+  return (WasmPtr) nullptr;
 }
 
 void deleteFont(WasmPtr font) { reinterpret_cast<HBFont*>(font)->unref(); }
 
 uint16_t fontAxisCount(WasmPtr ptr)
 {
-    HBFont* font = reinterpret_cast<HBFont*>(ptr);
-    return (uint16_t)font->getAxisCount();
+  HBFont* font = reinterpret_cast<HBFont*>(ptr);
+  return (uint16_t)font->getAxisCount();
 }
 
 rive::Font::Axis fontAxis(WasmPtr ptr, uint16_t index)
 {
-    HBFont* font = reinterpret_cast<HBFont*>(ptr);
-    return font->getAxis(index);
+  HBFont* font = reinterpret_cast<HBFont*>(ptr);
+  return font->getAxis(index);
 }
 
 float fontAxisValue(WasmPtr ptr, uint32_t axisTag)
 {
-    HBFont* font = reinterpret_cast<HBFont*>(ptr);
-    return font->getAxisValue(axisTag);
+  HBFont* font = reinterpret_cast<HBFont*>(ptr);
+  return font->getAxisValue(axisTag);
 }
 
 struct GlyphPath
 {
-    WasmPtr rawPath;
-    WasmPtr points;
-    WasmPtr verbs;
-    uint16_t verbCount;
+  WasmPtr rawPath;
+  WasmPtr points;
+  WasmPtr verbs;
+  uint16_t verbCount;
 };
 
 GlyphPath makeGlyphPath(WasmPtr fontPtr, rive::GlyphID id)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    rive::RawPath* path = nullptr;
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  rive::RawPath* path = nullptr;
 
-    const rive::RawPath& glyphRawPath = font->getPath(id);
-    if (glyphRawPath.computeCoarseArea() >= 0)
-    {
-        path = new rive::RawPath(glyphRawPath);
-    }
-    else
-    {
-        rive::RawPath scratchPath;
-        scratchPath.addPathBackwards(glyphRawPath);
-        path = new rive::RawPath(scratchPath);
-    }
+  const rive::RawPath& glyphRawPath = font->getPath(id);
+  if (glyphRawPath.computeCoarseArea() >= 0)
+  {
+    path = new rive::RawPath(glyphRawPath);
+  }
+  else
+  {
+    rive::RawPath scratchPath;
+    scratchPath.addPathBackwards(glyphRawPath);
+    path = new rive::RawPath(scratchPath);
+  }
 
-    return {
-        .rawPath = (WasmPtr)path,
-        .points = (WasmPtr)path->points().data(),
-        .verbs = (WasmPtr)path->verbs().data(),
-        .verbCount = (uint16_t)path->verbs().size(),
-    };
+  return {
+      .rawPath = (WasmPtr)path,
+      .points = (WasmPtr)path->points().data(),
+      .verbs = (WasmPtr)path->verbs().data(),
+      .verbCount = (uint16_t)path->verbs().size(),
+  };
 }
 
 void deleteGlyphPath(WasmPtr rawPath)
 {
-    delete reinterpret_cast<rive::RawPath*>(rawPath);
+  delete reinterpret_cast<rive::RawPath*>(rawPath);
 }
 
 void deleteShapeResult(WasmPtr shaperResult)
 {
-    delete reinterpret_cast<rive::SimpleArray<rive::Paragraph>*>(shaperResult);
+  delete reinterpret_cast<rive::SimpleArray<rive::Paragraph>*>(shaperResult);
 }
 
-WasmPtr breakLines(WasmPtr paragraphsPtr,
-                   float width,
-                   uint8_t align,
-                   uint8_t wrap)
+WasmPtr breakLines(
+    WasmPtr paragraphsPtr,
+    float width,
+    uint8_t align,
+    uint8_t wrap,
+    uint8_t wordBreak)
 {
-    bool autoWidth = width == -1.0f;
-    auto paragraphs =
-        reinterpret_cast<rive::SimpleArray<rive::Paragraph>*>(paragraphsPtr);
-    float paragraphWidth = width;
+  bool autoWidth = width == -1.0f;
+  auto paragraphs = reinterpret_cast<rive::SimpleArray<rive::Paragraph>*>(
+      paragraphsPtr);
+  float paragraphWidth = width;
 
-    rive::SimpleArrayBuilder<uint16_t> paragraphLines;
+  rive::SimpleArrayBuilder<uint16_t> paragraphLines;
 
-    rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>* lines =
-        new rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>(
-            paragraphs->size());
-    rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>& linesRef = *lines;
-    size_t paragraphIndex = 0;
-    for (auto& para : *paragraphs)
+  rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>*
+      lines = new rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>(
+          paragraphs->size());
+  rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>& linesRef = *lines;
+  size_t paragraphIndex = 0;
+  for (auto& para : *paragraphs)
+  {
+    linesRef[paragraphIndex] = rive::GlyphLine::BreakLines(
+        para.runs,
+        (autoWidth || (rive::TextWrap)wrap == rive::TextWrap::noWrap) ? -1.0f
+                                                                      : width,
+        (rive::TextWordBreak)wordBreak);
+    if (autoWidth)
     {
-        linesRef[paragraphIndex] = rive::GlyphLine::BreakLines(
-            para.runs,
-            (autoWidth || (rive::TextWrap)wrap == rive::TextWrap::noWrap)
-                ? -1.0f
-                : width);
-        if (autoWidth)
-        {
-            paragraphWidth = std::max(
-                paragraphWidth,
-                rive::GlyphLine::ComputeMaxWidth(linesRef[paragraphIndex],
-                                                 para.runs));
-        }
-        paragraphIndex++;
+      paragraphWidth = std::max(
+          paragraphWidth,
+          rive::GlyphLine::ComputeMaxWidth(
+              linesRef[paragraphIndex],
+              para.runs));
     }
-    paragraphIndex = 0;
-    for (auto& para : *paragraphs)
-    {
-        rive::GlyphLine::ComputeLineSpacing(paragraphIndex == 0,
-                                            linesRef[paragraphIndex],
-                                            para.runs,
-                                            paragraphWidth,
-                                            (rive::TextAlign)align);
-        paragraphIndex++;
-    }
-    return (WasmPtr)lines;
+    paragraphIndex++;
+  }
+  paragraphIndex = 0;
+  for (auto& para : *paragraphs)
+  {
+    rive::GlyphLine::ComputeLineSpacing(
+        paragraphIndex == 0,
+        linesRef[paragraphIndex],
+        para.runs,
+        paragraphWidth,
+        (rive::TextAlign)align,
+        para.baseDirection());
+    paragraphIndex++;
+  }
+  return (WasmPtr)lines;
 }
 
 void deleteLines(WasmPtr lines)
 {
-    delete reinterpret_cast<
-        rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>*>(lines);
+  delete reinterpret_cast<
+      rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>*>(lines);
 }
 
 WasmPtr fontFeatures(WasmPtr fontPtr)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return (WasmPtr) nullptr;
-    }
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return (WasmPtr) nullptr;
+  }
 
-    return (WasmPtr) new rive::SimpleArray<uint32_t>(font->features());
+  return (WasmPtr) new rive::SimpleArray<uint32_t>(font->features());
 }
 
 float fontAscent(WasmPtr fontPtr)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return 0.0f;
-    }
-    return font->lineMetrics().ascent;
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return 0.0f;
+  }
+  return font->lineMetrics().ascent;
 }
 
 float fontDescent(WasmPtr fontPtr)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return 0.0f;
-    }
-    return font->lineMetrics().descent;
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return 0.0f;
+  }
+  return font->lineMetrics().descent;
 }
 
 float fontCapHeight(WasmPtr fontPtr)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return 0.0f;
-    }
-    return font->lineMetrics().capHeight;
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return 0.0f;
+  }
+  return font->lineMetrics().capHeight;
 }
 
 float fontXHeight(WasmPtr fontPtr)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return 0.0f;
-    }
-    return font->lineMetrics().xHeight;
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return 0.0f;
+  }
+  return font->lineMetrics().xHeight;
+}
+
+rive::Font::InkExtents fontGlyphInkExtents(WasmPtr fontPtr, rive::GlyphID id)
+{
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return {};
+  }
+  return font->glyphInkExtents(id);
+}
+
+FontDecorationMetrics fontDecorationMetrics(WasmPtr fontPtr)
+{
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return {};
+  }
+  return decorationMetricsOf(font);
 }
 
 float convertStringToNumber(WasmPtr strPtr)
 {
-    auto str = reinterpret_cast<char*>(strPtr);
-    errno = 0; // Clear errno before the call
-    float v = std::atof(str);
-    if (errno == 0)
-    {
-        return v;
-    }
-    return 0.0f;
+  auto str = reinterpret_cast<char*>(strPtr);
+  errno = 0; // Clear errno before the call
+  float v = std::atof(str);
+  if (errno == 0)
+  {
+    return v;
+  }
+  return 0.0f;
 }
 
 float convertIntToNumber(int val) { return static_cast<float>(val); }
 
+WasmPtr formatTemplateNumber(float value, WasmPtr specPtr)
+{
+  return (WasmPtr)formatTemplateNumberCopy(
+      value,
+      reinterpret_cast<const char*>(specPtr));
+}
+
 void deleteFontFeatures(WasmPtr features)
 {
-    delete reinterpret_cast<rive::SimpleArray<uint32_t>*>(features);
+  delete reinterpret_cast<rive::SimpleArray<uint32_t>*>(features);
 }
 
 void disableFallbackFonts() { rive::Font::gFallbackProcEnabled = false; }
@@ -369,140 +523,195 @@ std::vector<rive::Font*> fallbackFonts;
 
 void setFallbackFonts(emscripten::val fontsList)
 {
-    std::vector<int> fonts(fontsList["length"].as<unsigned>());
-    {
-        emscripten::val memoryView{
-            emscripten::typed_memory_view(fonts.size(), fonts.data())};
-        memoryView.call<void>("set", fontsList);
-    }
+  std::vector<int> fonts(fontsList["length"].as<unsigned>());
+  {
+    emscripten::val memoryView{
+        emscripten::typed_memory_view(fonts.size(), fonts.data())};
+    memoryView.call<void>("set", fontsList);
+  }
 
-    fallbackFonts = std::vector<rive::Font*>();
-    for (auto fontPtr : fonts)
-    {
-        fallbackFonts.push_back(reinterpret_cast<rive::Font*>(fontPtr));
-    }
+  fallbackFonts = std::vector<rive::Font*>();
+  for (auto fontPtr : fonts)
+  {
+    fallbackFonts.push_back(reinterpret_cast<rive::Font*>(fontPtr));
+  }
+  // New fonts serve any language until setFallbackFontLanguages says.
+  fallbackFontLanguages.clear();
+  rive::Font::fallbackFontsChanged();
 }
 
-static rive::rcp<rive::Font> pickFallbackFont(const rive::Unichar missing,
-                                              const uint32_t fallbackIndex,
-                                              const rive::Font*)
+// [languagesList] is a Uint8Array of TextLanguageIds, one per fallback font.
+void setFallbackFontLanguages(emscripten::val languagesList)
 {
-    if (fallbackIndex > 0)
-    {
-        return nullptr;
-    }
-    size_t length = fallbackFonts.size();
-    for (size_t i = 0; i < length; i++)
-    {
-        HBFont* font = static_cast<HBFont*>(fallbackFonts[i]);
-        if (font->hasGlyph(missing))
-        {
-            rive::rcp<rive::Font> rcFont = rive::rcp<rive::Font>(font);
-            // because the font was released at load time, we need to give it an
-            // extra ref whenever we bump it to a reference counted pointer.
-            rcFont->ref();
-            return rcFont;
-        }
-    }
+  std::vector<rive::TextLanguageId> languages(
+      languagesList["length"].as<unsigned>());
+  {
+    emscripten::val memoryView{
+        emscripten::typed_memory_view(languages.size(), languages.data())};
+    memoryView.call<void>("set", languagesList);
+  }
+  fallbackFontLanguages = std::move(languages);
+  rive::Font::fallbackFontsChanged();
+}
+
+int internLanguage(std::string tag) { return rive::TextLanguages::intern(tag); }
+
+// [languagesList] is a JS array of strings, most preferred first.
+void setSystemLanguages(emscripten::val languagesList)
+{
+  unsigned length = languagesList["length"].as<unsigned>();
+  std::vector<std::string> languages;
+  languages.reserve(length);
+  for (unsigned i = 0; i < length; i++)
+  {
+    languages.push_back(languagesList[i].as<std::string>());
+  }
+  setSystemLanguagesFrom(languages);
+}
+
+static rive::rcp<rive::Font> pickFallbackFontForRequest(
+    const rive::Font::FallbackRequest& request)
+{
+  if (request.fallbackIndex > 0)
+  {
     return nullptr;
+  }
+  rive::rcp<rive::Font> rcFont = rive::rcp<rive::Font>(
+      pickFallbackForRequest(fallbackFonts, request));
+  if (rcFont != nullptr)
+  {
+    // because the font was released at load time, we need to give it an
+    // extra ref whenever we bump it to a reference counted pointer.
+    rcFont->ref();
+  }
+  return rcFont;
 }
 
-WasmPtr shapeText(emscripten::val codeUnits,
-                  emscripten::val runsList,
-                  int defaultLevel)
+static rive::rcp<rive::Font> pickFallbackFont(
+    const rive::Unichar missing,
+    const uint32_t fallbackIndex,
+    const rive::Font*)
 {
-    std::vector<uint8_t> runsBytes(runsList["byteLength"].as<unsigned>());
+  if (fallbackIndex > 0)
+  {
+    return nullptr;
+  }
+  size_t length = fallbackFonts.size();
+  for (size_t i = 0; i < length; i++)
+  {
+    HBFont* font = static_cast<HBFont*>(fallbackFonts[i]);
+    if (font->hasGlyph(missing))
     {
-        emscripten::val memoryView{
-            emscripten::typed_memory_view(runsBytes.size(), runsBytes.data())};
-        memoryView.call<void>("set", runsList);
+      rive::rcp<rive::Font> rcFont = rive::rcp<rive::Font>(font);
+      // because the font was released at load time, we need to give it an
+      // extra ref whenever we bump it to a reference counted pointer.
+      rcFont->ref();
+      return rcFont;
     }
-    std::vector<uint32_t> codeUnitArray(codeUnits["length"].as<unsigned>());
-    {
-        emscripten::val memoryView{
-            emscripten::typed_memory_view(codeUnitArray.size(),
-                                          codeUnitArray.data())};
-        memoryView.call<void>("set", codeUnits);
-    }
-
-    auto runCount = runsBytes.size() / sizeof(rive::TextRun);
-    rive::TextRun* runs = reinterpret_cast<rive::TextRun*>(runsBytes.data());
-
-    if (runCount > 0)
-    {
-        auto result = (WasmPtr) new rive::SimpleArray<rive::Paragraph>(
-            runs[0].font->shapeText(codeUnitArray,
-                                    rive::Span<rive::TextRun>(runs, runCount),
-                                    defaultLevel));
-        return result;
-    }
-    return {};
+  }
+  return nullptr;
 }
 
-WasmPtr makeFontWithOptions(WasmPtr fontPtr,
-                            emscripten::val coordsList,
-                            emscripten::val featuresList)
+WasmPtr shapeText(
+    emscripten::val codeUnits,
+    emscripten::val runsList,
+    int defaultLevel)
 {
-    std::vector<uint8_t> coordsBytes(coordsList["byteLength"].as<unsigned>());
-    {
-        emscripten::val memoryView{
-            emscripten::typed_memory_view(coordsBytes.size(),
-                                          coordsBytes.data())};
-        memoryView.call<void>("set", coordsList);
-    }
-    auto coordsCount = coordsBytes.size() / sizeof(rive::Font::Coord);
-    rive::Font::Coord* coords =
-        reinterpret_cast<rive::Font::Coord*>(coordsBytes.data());
+  std::vector<uint8_t> runsBytes(runsList["byteLength"].as<unsigned>());
+  {
+    emscripten::val memoryView{
+        emscripten::typed_memory_view(runsBytes.size(), runsBytes.data())};
+    memoryView.call<void>("set", runsList);
+  }
+  std::vector<uint32_t> codeUnitArray(codeUnits["length"].as<unsigned>());
+  {
+    emscripten::val memoryView{emscripten::typed_memory_view(
+        codeUnitArray.size(),
+        codeUnitArray.data())};
+    memoryView.call<void>("set", codeUnits);
+  }
 
-    std::vector<uint8_t> featuresBytes(
-        featuresList["byteLength"].as<unsigned>());
-    {
-        emscripten::val memoryView{
-            emscripten::typed_memory_view(featuresBytes.size(),
-                                          featuresBytes.data())};
-        memoryView.call<void>("set", featuresList);
-    }
-    auto featuresCount = featuresBytes.size() / sizeof(rive::Font::Feature);
-    rive::Font::Feature* features =
-        reinterpret_cast<rive::Font::Feature*>(featuresBytes.data());
+  auto runCount = runsBytes.size() / sizeof(rive::TextRun);
+  rive::TextRun* runs = reinterpret_cast<rive::TextRun*>(runsBytes.data());
 
-    HBFont* font = reinterpret_cast<HBFont*>(fontPtr);
-    auto variableFont = font->withOptions(
-        rive::Span<rive::Font::Coord>(coords, coordsCount),
-        rive::Span<rive::Font::Feature>(features, featuresCount));
-    if (variableFont != nullptr)
-    {
-        return (WasmPtr)variableFont.release();
-    }
-    return (WasmPtr) nullptr;
+  if (runCount > 0)
+  {
+    auto result = (WasmPtr) new rive::SimpleArray<rive::Paragraph>(
+        runs[0].font->shapeText(
+            codeUnitArray,
+            rive::Span<rive::TextRun>(runs, runCount),
+            defaultLevel));
+    return result;
+  }
+  return {};
+}
+
+WasmPtr makeFontWithOptions(
+    WasmPtr fontPtr,
+    emscripten::val coordsList,
+    emscripten::val featuresList)
+{
+  std::vector<uint8_t> coordsBytes(coordsList["byteLength"].as<unsigned>());
+  {
+    emscripten::val memoryView{
+        emscripten::typed_memory_view(coordsBytes.size(), coordsBytes.data())};
+    memoryView.call<void>("set", coordsList);
+  }
+  auto coordsCount = coordsBytes.size() / sizeof(rive::Font::Coord);
+  rive::Font::Coord* coords = reinterpret_cast<rive::Font::Coord*>(
+      coordsBytes.data());
+
+  std::vector<uint8_t> featuresBytes(featuresList["byteLength"].as<unsigned>());
+  {
+    emscripten::val memoryView{emscripten::typed_memory_view(
+        featuresBytes.size(),
+        featuresBytes.data())};
+    memoryView.call<void>("set", featuresList);
+  }
+  auto featuresCount = featuresBytes.size() / sizeof(rive::Font::Feature);
+  rive::Font::Feature* features = reinterpret_cast<rive::Font::Feature*>(
+      featuresBytes.data());
+
+  HBFont* font = reinterpret_cast<HBFont*>(fontPtr);
+  auto variableFont = font->withOptions(
+      rive::Span<rive::Font::Coord>(coords, coordsCount),
+      rive::Span<rive::Font::Feature>(features, featuresCount));
+  if (variableFont != nullptr)
+  {
+    return (WasmPtr)variableFont.release();
+  }
+  return (WasmPtr) nullptr;
 }
 
 void init()
 {
-    fallbackFonts.clear();
-    rive::Font::gFallbackProc = pickFallbackFont;
+  fallbackFonts.clear();
+  fallbackFontLanguages.clear();
+  rive::Font::gFallbackProc = pickFallbackFont;
+  rive::Font::gFallbackRequestProc = pickFallbackFontForRequest;
+  rive::Font::fallbackFontsChanged();
 }
 
 // Color glyph (emoji) support - WASM versions.
 
 bool wasmFontHasColorGlyphs(WasmPtr fontPtr)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return false;
-    }
-    return font->hasColorGlyphs();
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return false;
+  }
+  return font->hasColorGlyphs();
 }
 
 bool wasmFontIsColorGlyph(WasmPtr fontPtr, rive::GlyphID glyphId)
 {
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr)
-    {
-        return false;
-    }
-    return font->isColorGlyph(glyphId);
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr)
+  {
+    return false;
+  }
+  return font->isColorGlyph(glyphId);
 }
 
 // Returns a serialized binary buffer with all color glyph layers.
@@ -524,43 +733,46 @@ bool wasmFontIsColorGlyph(WasmPtr fontPtr, rive::GlyphID glyphId)
 //       float[8] gradientParams (x0,y0,x1,y1,r0,r1,startAngle,endAngle)
 // Returns a WasmPtr to the buffer and writes the size to *outSize.
 // Caller frees with wasmDeleteColorGlyphBuffer.
-WasmPtr wasmGetColorGlyphLayers(WasmPtr fontPtr,
-                                rive::GlyphID glyphId,
-                                uint32_t foregroundColor,
-                                WasmPtr outSizePtr)
+WasmPtr wasmGetColorGlyphLayers(
+    WasmPtr fontPtr,
+    rive::GlyphID glyphId,
+    uint32_t foregroundColor,
+    WasmPtr outSizePtr)
 {
-    auto* outSize = reinterpret_cast<uint32_t*>(outSizePtr);
-    auto font = reinterpret_cast<HBFont*>(fontPtr);
-    if (font == nullptr || outSize == nullptr)
-    {
-        if (outSize)
-            *outSize = 0;
-        return 0;
-    }
-    std::vector<rive::Font::ColorGlyphLayer> layers;
-    size_t count =
-        font->getColorLayers(glyphId, layers, (rive::ColorInt)foregroundColor);
-    if (count == 0)
-    {
-        *outSize = 0;
-        return 0;
-    }
+  auto* outSize = reinterpret_cast<uint32_t*>(outSizePtr);
+  auto font = reinterpret_cast<HBFont*>(fontPtr);
+  if (font == nullptr || outSize == nullptr)
+  {
+    if (outSize)
+      *outSize = 0;
+    return 0;
+  }
+  std::vector<rive::Font::ColorGlyphLayer> layers;
+  size_t count = font->getColorLayers(
+      glyphId,
+      layers,
+      (rive::ColorInt)foregroundColor);
+  if (count == 0)
+  {
+    *outSize = 0;
+    return 0;
+  }
 
-    size_t totalSize = colorLayerBufferSize(layers);
-    auto* buffer = new uint8_t[totalSize];
-    uint8_t* end = writeColorLayerBuffer(layers, buffer);
+  size_t totalSize = colorLayerBufferSize(layers);
+  auto* buffer = new uint8_t[totalSize];
+  uint8_t* end = writeColorLayerBuffer(layers, buffer);
 
-    *outSize = (uint32_t)(end - buffer);
-    return (WasmPtr)buffer;
+  *outSize = (uint32_t)(end - buffer);
+  return (WasmPtr)buffer;
 }
 
 void wasmDeleteColorGlyphBuffer(WasmPtr ptr)
 {
-    if (ptr == 0)
-    {
-        return;
-    }
-    delete[] reinterpret_cast<uint8_t*>(ptr);
+  if (ptr == 0)
+  {
+    return;
+  }
+  delete[] reinterpret_cast<uint8_t*>(ptr);
 }
 
 #ifdef DEBUG
@@ -569,94 +781,111 @@ void wasmDeleteColorGlyphBuffer(WasmPtr ptr)
 // clang-format on
 void assertSomeAssumptions()
 {
-    // These assumptions are important as our rive_text_wasm.dart integration
-    // relies on knowing the exact offsets of these struct elements. When and if
-    // we ever move to the proposed Wasm64 (currently not a standard), we'll
-    // need to make adjustements here.
-    assert(sizeof(rive::TextRun) == 28);
-    assert(OFFSET_OF(rive::TextRun, font) == 0);
-    assert(OFFSET_OF(rive::TextRun, size) == 4);
-    assert(OFFSET_OF(rive::TextRun, lineHeight) == 8);
-    assert(OFFSET_OF(rive::TextRun, letterSpacing) == 12);
-    assert(OFFSET_OF(rive::TextRun, unicharCount) == 16);
-    assert(OFFSET_OF(rive::TextRun, script) == 20);
-    assert(OFFSET_OF(rive::TextRun, styleId) == 24);
-    assert(OFFSET_OF(rive::TextRun, level) == 26);
+  // These assumptions are important as our rive_text_wasm.dart integration
+  // relies on knowing the exact offsets of these struct elements. When and if
+  // we ever move to the proposed Wasm64 (currently not a standard), we'll
+  // need to make adjustements here.
+  assert(sizeof(rive::TextRun) == 28);
+  assert(OFFSET_OF(rive::TextRun, font) == 0);
+  assert(OFFSET_OF(rive::TextRun, size) == 4);
+  assert(OFFSET_OF(rive::TextRun, lineHeight) == 8);
+  assert(OFFSET_OF(rive::TextRun, letterSpacing) == 12);
+  assert(OFFSET_OF(rive::TextRun, unicharCount) == 16);
+  assert(OFFSET_OF(rive::TextRun, script) == 20);
+  assert(OFFSET_OF(rive::TextRun, styleId) == 24);
+  assert(OFFSET_OF(rive::TextRun, level) == 26);
+  assert(OFFSET_OF(rive::TextRun, language) == 27);
 
-    assert(sizeof(rive::Paragraph) == 12);
-    assert(OFFSET_OF(rive::Paragraph, runs) == 0);
-    assert(OFFSET_OF(rive::Paragraph, level) == 8);
+  assert(sizeof(rive::Paragraph) == 12);
+  assert(OFFSET_OF(rive::Paragraph, runs) == 0);
+  assert(OFFSET_OF(rive::Paragraph, level) == 8);
 
-    assert(sizeof(rive::GlyphRun) == 76);
-    assert(OFFSET_OF(rive::GlyphRun, font) == 0);
-    assert(OFFSET_OF(rive::GlyphRun, size) == 4);
-    assert(OFFSET_OF(rive::GlyphRun, lineHeight) == 8);
-    assert(OFFSET_OF(rive::GlyphRun, letterSpacing) == 12);
-    assert(OFFSET_OF(rive::GlyphRun, glyphs) == 16);
-    assert(OFFSET_OF(rive::GlyphRun, textIndices) == 24);
-    assert(OFFSET_OF(rive::GlyphRun, advances) == 32);
-    assert(OFFSET_OF(rive::GlyphRun, xpos) == 40);
-    assert(OFFSET_OF(rive::GlyphRun, offsets) == 48);
-    assert(OFFSET_OF(rive::GlyphRun, breaks) == 56);
-    assert(OFFSET_OF(rive::GlyphRun, styleId) == 64);
-    assert(OFFSET_OF(rive::GlyphRun, level) == 66);
-    assert(OFFSET_OF(rive::GlyphRun, joiners) == 68);
+  assert(sizeof(rive::GlyphRun) == 76);
+  assert(OFFSET_OF(rive::GlyphRun, font) == 0);
+  assert(OFFSET_OF(rive::GlyphRun, size) == 4);
+  assert(OFFSET_OF(rive::GlyphRun, lineHeight) == 8);
+  assert(OFFSET_OF(rive::GlyphRun, letterSpacing) == 12);
+  assert(OFFSET_OF(rive::GlyphRun, glyphs) == 16);
+  assert(OFFSET_OF(rive::GlyphRun, textIndices) == 24);
+  assert(OFFSET_OF(rive::GlyphRun, advances) == 32);
+  assert(OFFSET_OF(rive::GlyphRun, xpos) == 40);
+  assert(OFFSET_OF(rive::GlyphRun, offsets) == 48);
+  assert(OFFSET_OF(rive::GlyphRun, breaks) == 56);
+  assert(OFFSET_OF(rive::GlyphRun, styleId) == 64);
+  assert(OFFSET_OF(rive::GlyphRun, level) == 66);
+  assert(OFFSET_OF(rive::GlyphRun, language) == 67);
+  assert(OFFSET_OF(rive::GlyphRun, joiners) == 68);
 
-    assert(sizeof(rive::GlyphLine) == 32);
+  assert(sizeof(rive::GlyphLine) == 32);
 }
 #endif
 
 EMSCRIPTEN_BINDINGS(RiveText)
 {
-    function("makeFont", &makeFont, allow_raw_pointers());
-    function("deleteFont", &deleteFont);
+  function("makeFont", &makeFont, allow_raw_pointers());
+  function("deleteFont", &deleteFont);
 
-    value_array<rive::Font::Axis>("FontAxis")
-        .element(&rive::Font::Axis::tag)
-        .element(&rive::Font::Axis::min)
-        .element(&rive::Font::Axis::def)
-        .element(&rive::Font::Axis::max);
+  value_array<rive::Font::Axis>("FontAxis")
+      .element(&rive::Font::Axis::tag)
+      .element(&rive::Font::Axis::min)
+      .element(&rive::Font::Axis::def)
+      .element(&rive::Font::Axis::max);
 
-    value_array<GlyphPath>("GlyphPath")
-        .element(&GlyphPath::rawPath)
-        .element(&GlyphPath::points)
-        .element(&GlyphPath::verbs)
-        .element(&GlyphPath::verbCount);
+  value_array<rive::Font::InkExtents>("GlyphInkExtents")
+      .element(&rive::Font::InkExtents::top)
+      .element(&rive::Font::InkExtents::bottom);
+  value_array<FontDecorationMetrics>("FontDecorationMetrics")
+      .element(&FontDecorationMetrics::underlinePosition)
+      .element(&FontDecorationMetrics::underlineThickness)
+      .element(&FontDecorationMetrics::strikeoutPosition)
+      .element(&FontDecorationMetrics::strikeoutThickness);
 
-    function("fontAxisCount", &fontAxisCount);
-    function("fontAxis", &fontAxis);
-    function("fontAxisValue", &fontAxisValue);
-    function("makeFontWithOptions", &makeFontWithOptions);
-    function("fontFeatures", &fontFeatures);
-    function("deleteFontFeatures", &deleteFontFeatures);
-    function("disableFallbackFonts", &disableFallbackFonts);
-    function("enableFallbackFonts", &enableFallbackFonts);
+  value_array<GlyphPath>("GlyphPath")
+      .element(&GlyphPath::rawPath)
+      .element(&GlyphPath::points)
+      .element(&GlyphPath::verbs)
+      .element(&GlyphPath::verbCount);
 
-    function("fontAscent", &fontAscent);
-    function("fontDescent", &fontDescent);
-    function("fontCapHeight", &fontCapHeight);
-    function("fontXHeight", &fontXHeight);
-    function("convertStringToNumber", &convertStringToNumber);
-    function("convertIntToNumber", &convertIntToNumber);
+  function("fontAxisCount", &fontAxisCount);
+  function("fontAxis", &fontAxis);
+  function("fontAxisValue", &fontAxisValue);
+  function("makeFontWithOptions", &makeFontWithOptions);
+  function("fontFeatures", &fontFeatures);
+  function("deleteFontFeatures", &deleteFontFeatures);
+  function("disableFallbackFonts", &disableFallbackFonts);
+  function("enableFallbackFonts", &enableFallbackFonts);
 
-    function("makeGlyphPath", &makeGlyphPath);
-    function("deleteGlyphPath", &deleteGlyphPath);
+  function("fontAscent", &fontAscent);
+  function("fontDescent", &fontDescent);
+  function("fontCapHeight", &fontCapHeight);
+  function("fontXHeight", &fontXHeight);
+  function("fontGlyphInkExtents", &fontGlyphInkExtents);
+  function("fontDecorationMetrics", &fontDecorationMetrics);
+  function("convertStringToNumber", &convertStringToNumber);
+  function("convertIntToNumber", &convertIntToNumber);
+  function("formatTemplateNumber", &formatTemplateNumber);
 
-    function("shapeText", &shapeText);
-    function("setFallbackFonts", &setFallbackFonts);
-    function("deleteShapeResult", &deleteShapeResult);
+  function("makeGlyphPath", &makeGlyphPath);
+  function("deleteGlyphPath", &deleteGlyphPath);
 
-    function("breakLines", &breakLines);
-    function("deleteLines", &deleteLines);
-    function("init", &init);
+  function("shapeText", &shapeText);
+  function("setFallbackFonts", &setFallbackFonts);
+  function("setFallbackFontLanguages", &setFallbackFontLanguages);
+  function("internLanguage", &internLanguage);
+  function("setSystemLanguages", &setSystemLanguages);
+  function("deleteShapeResult", &deleteShapeResult);
 
-    function("fontHasColorGlyphs", &wasmFontHasColorGlyphs);
-    function("fontIsColorGlyph", &wasmFontIsColorGlyph);
-    function("getColorGlyphLayers", &wasmGetColorGlyphLayers);
-    function("deleteColorGlyphBuffer", &wasmDeleteColorGlyphBuffer);
+  function("breakLines", &breakLines);
+  function("deleteLines", &deleteLines);
+  function("init", &init);
+
+  function("fontHasColorGlyphs", &wasmFontHasColorGlyphs);
+  function("fontIsColorGlyph", &wasmFontIsColorGlyph);
+  function("getColorGlyphLayers", &wasmGetColorGlyphLayers);
+  function("deleteColorGlyphBuffer", &wasmDeleteColorGlyphBuffer);
 
 #ifdef DEBUG
-    function("assertSomeAssumptions", &assertSomeAssumptions);
+  function("assertSomeAssumptions", &assertSomeAssumptions);
 #endif
 }
 #else
@@ -669,63 +898,77 @@ EMSCRIPTEN_BINDINGS(RiveText)
 EXPORT
 rive::Font* makeFont(const uint8_t* bytes, uint64_t length)
 {
-    if (bytes == nullptr)
-    {
-        return nullptr;
-    }
-    auto result = HBFont::Decode(rive::Span<const uint8_t>(bytes, length));
-    if (result)
-    {
-        auto ptr = result.release();
-        return ptr;
-    }
+  if (bytes == nullptr)
+  {
     return nullptr;
+  }
+  auto result = HBFont::Decode(rive::Span<const uint8_t>(bytes, length));
+  if (result)
+  {
+    auto ptr = result.release();
+    return ptr;
+  }
+  return nullptr;
+}
+
+EXPORT rive::Font* makeFontFromFile(const char* path)
+{
+  if (path == nullptr)
+  {
+    return nullptr;
+  }
+  auto result = HBFont::DecodeFile(path);
+  if (result)
+  {
+    return result.release();
+  }
+  return nullptr;
 }
 
 EXPORT void riveFontDummyLinker()
 {
-    // Force including for Linux.
+  // Force including for Linux.
 }
 
 EXPORT void deleteFont(rive::Font* font)
 {
-    if (font != nullptr)
-    {
-        font->unref();
-    }
+  if (font != nullptr)
+  {
+    font->unref();
+  }
 }
 
 struct GlyphPath
 {
-    rive::RawPath* rawPath;
-    rive::Vec2D* points;
-    rive::PathVerb* verbs;
-    uint16_t verbCount;
+  rive::RawPath* rawPath;
+  rive::Vec2D* points;
+  const rive::PathVerb* verbs;
+  uint16_t verbCount;
 };
 
 EXPORT
 GlyphPath makeGlyphPath(rive::Font* font, rive::GlyphID id)
 {
-    rive::RawPath* path = nullptr;
+  rive::RawPath* path = nullptr;
 
-    const rive::RawPath& glyphRawPath = font->getPath(id);
-    if (glyphRawPath.computeCoarseArea() >= 0)
-    {
-        path = new rive::RawPath(glyphRawPath);
-    }
-    else
-    {
-        rive::RawPath scratchPath;
-        scratchPath.addPathBackwards(glyphRawPath);
-        path = new rive::RawPath(scratchPath);
-    }
+  const rive::RawPath& glyphRawPath = font->getPath(id);
+  if (glyphRawPath.computeCoarseArea() >= 0)
+  {
+    path = new rive::RawPath(glyphRawPath);
+  }
+  else
+  {
+    rive::RawPath scratchPath;
+    scratchPath.addPathBackwards(glyphRawPath);
+    path = new rive::RawPath(scratchPath);
+  }
 
-    return {
-        .rawPath = path,
-        .points = path->points().data(),
-        .verbs = path->verbs().data(),
-        .verbCount = (uint16_t)path->verbs().size(),
-    };
+  return {
+      .rawPath = path,
+      .points = path->points().data(),
+      .verbs = path->verbs().data(),
+      .verbCount = (uint16_t)path->verbs().size(),
+  };
 }
 
 EXPORT void deleteGlyphPath(rive::RawPath* rawPath) { delete rawPath; }
@@ -733,19 +976,19 @@ EXPORT void deleteGlyphPath(rive::RawPath* rawPath) { delete rawPath; }
 EXPORT
 uint16_t fontAxisCount(rive::Font* font)
 {
-    return (uint16_t)font->getAxisCount();
+  return (uint16_t)font->getAxisCount();
 }
 
 EXPORT
 HBFont::Axis fontAxis(rive::Font* font, uint16_t index)
 {
-    return font->getAxis(index);
+  return font->getAxis(index);
 }
 
 EXPORT
 float fontAxisValue(rive::Font* font, uint32_t axisTag)
 {
-    return font->getAxisValue(axisTag);
+  return font->getAxisValue(axisTag);
 }
 
 EXPORT
@@ -761,108 +1004,132 @@ EXPORT
 float fontXHeight(rive::Font* font) { return font->lineMetrics().xHeight; }
 
 EXPORT
+rive::Font::InkExtents fontGlyphInkExtents(rive::Font* font, rive::GlyphID id)
+{
+  return font->glyphInkExtents(id);
+}
+
+EXPORT
+FontDecorationMetrics fontDecorationMetrics(rive::Font* font)
+{
+  return decorationMetricsOf(font);
+}
+
+EXPORT
 float convertStringToNumber(char* str)
 {
 
-    errno = 0; // Clear errno before the call
-    float v = std::atof(str);
-    if (errno == 0)
-    {
-        return v;
-    }
-    return 0.0f;
+  errno = 0; // Clear errno before the call
+  float v = std::atof(str);
+  if (errno == 0)
+  {
+    return v;
+  }
+  return 0.0f;
 }
 
 EXPORT
 float convertIntToNumber(int value) { return static_cast<float>(value); }
 
 EXPORT
-rive::Font* makeFontWithOptions(rive::Font* font,
-                                rive::Font::Coord* coords,
-                                uint64_t coordsLength,
-                                rive::Font::Feature* features,
-                                uint64_t featureLength)
+const char* formatTemplateNumber(float value, const char* spec)
 {
-    auto result = font->withOptions(
-        rive::Span<rive::Font::Coord>(coords, coordsLength),
-        rive::Span<rive::Font::Feature>(features, featureLength));
-    if (result)
-    {
-        auto ptr = result.release();
-        return ptr;
-    }
-    return nullptr;
+  return formatTemplateNumberCopy(value, spec);
 }
 
 EXPORT
-rive::SimpleArray<rive::Paragraph>* shapeText(const uint32_t* text,
-                                              uint64_t length,
-                                              rive::TextRun* runs,
-                                              uint64_t runsLength,
-                                              int defaultLevel)
+rive::Font* makeFontWithOptions(
+    rive::Font* font,
+    rive::Font::Coord* coords,
+    uint64_t coordsLength,
+    rive::Font::Feature* features,
+    uint64_t featureLength)
 {
-    if (runsLength == 0 || length == 0)
-    {
-        return nullptr;
-    }
-    return new rive::SimpleArray<rive::Paragraph>(
-        runs[0].font->shapeText(rive::Span<const uint32_t>(text, length),
-                                rive::Span<rive::TextRun>(runs, runsLength),
-                                defaultLevel));
+  auto result = font->withOptions(
+      rive::Span<rive::Font::Coord>(coords, coordsLength),
+      rive::Span<rive::Font::Feature>(features, featureLength));
+  if (result)
+  {
+    auto ptr = result.release();
+    return ptr;
+  }
+  return nullptr;
+}
+
+EXPORT
+rive::SimpleArray<rive::Paragraph>* shapeText(
+    const uint32_t* text,
+    uint64_t length,
+    rive::TextRun* runs,
+    uint64_t runsLength,
+    int defaultLevel)
+{
+  if (runsLength == 0 || length == 0)
+  {
+    return nullptr;
+  }
+  return new rive::SimpleArray<rive::Paragraph>(runs[0].font->shapeText(
+      rive::Span<const uint32_t>(text, length),
+      rive::Span<rive::TextRun>(runs, runsLength),
+      defaultLevel));
 }
 
 EXPORT void deleteShapeResult(rive::SimpleArray<rive::Paragraph>* shapeResult)
 {
-    delete shapeResult;
+  delete shapeResult;
 }
 
 EXPORT rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>* breakLines(
     rive::SimpleArray<rive::Paragraph>* paragraphs,
     float width,
     uint8_t align,
-    uint8_t wrap)
+    uint8_t wrap,
+    uint8_t wordBreak)
 {
-    bool autoWidth = width == -1.0f;
-    float paragraphWidth = width;
+  bool autoWidth = width == -1.0f;
+  float paragraphWidth = width;
 
-    rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>* lines =
-        new rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>(
-            paragraphs->size());
-    rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>& linesRef = *lines;
-    size_t paragraphIndex = 0;
-    for (auto& para : *paragraphs)
+  rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>*
+      lines = new rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>(
+          paragraphs->size());
+  rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>& linesRef = *lines;
+  size_t paragraphIndex = 0;
+  for (auto& para : *paragraphs)
+  {
+    linesRef[paragraphIndex] = rive::GlyphLine::BreakLines(
+        para.runs,
+        (autoWidth || (rive::TextWrap)wrap == rive::TextWrap::noWrap) ? -1.0f
+                                                                      : width,
+        (rive::TextWordBreak)wordBreak);
+    if (autoWidth)
     {
-        linesRef[paragraphIndex] = rive::GlyphLine::BreakLines(
-            para.runs,
-            (autoWidth || (rive::TextWrap)wrap == rive::TextWrap::noWrap)
-                ? -1.0f
-                : width);
-        if (autoWidth)
-        {
-            paragraphWidth = std::max(
-                paragraphWidth,
-                rive::GlyphLine::ComputeMaxWidth(linesRef[paragraphIndex],
-                                                 para.runs));
-        }
-        paragraphIndex++;
+      paragraphWidth = std::max(
+          paragraphWidth,
+          rive::GlyphLine::ComputeMaxWidth(
+              linesRef[paragraphIndex],
+              para.runs));
     }
-    paragraphIndex = 0;
-    for (auto& para : *paragraphs)
-    {
-        rive::GlyphLine::ComputeLineSpacing(paragraphIndex == 0,
-                                            linesRef[paragraphIndex],
-                                            para.runs,
-                                            paragraphWidth,
-                                            (rive::TextAlign)align);
-        paragraphIndex++;
-    }
-    return lines;
+    paragraphIndex++;
+  }
+  paragraphIndex = 0;
+  for (auto& para : *paragraphs)
+  {
+    rive::GlyphLine::ComputeLineSpacing(
+        paragraphIndex == 0,
+        linesRef[paragraphIndex],
+        para.runs,
+        paragraphWidth,
+        (rive::TextAlign)align,
+        para.baseDirection());
+    paragraphIndex++;
+  }
+  return lines;
 }
 
 EXPORT void deleteLines(
     rive::SimpleArray<rive::SimpleArray<rive::GlyphLine>>* result)
 {
-    delete result;
+  delete result;
 }
 
 std::vector<rive::Font*> fallbackFonts;
@@ -871,112 +1138,177 @@ bool useFallbackFonts = false;
 EXPORT
 void setFallbackFonts(rive::Font** fonts, uint64_t fontsLength)
 {
-    if (fontsLength == 0)
-    {
-        fallbackFonts = std::vector<rive::Font*>();
-        return;
-    }
+  if (fontsLength == 0)
+  {
+    fallbackFonts = std::vector<rive::Font*>();
+  }
+  else
+  {
     fallbackFonts = std::vector<rive::Font*>(fonts, fonts + fontsLength);
+  }
+  // New fonts serve any language until setFallbackFontLanguages says.
+  fallbackFontLanguages.clear();
+  rive::Font::fallbackFontsChanged();
 }
 
-static rive::rcp<rive::Font> pickFallbackFont(const rive::Unichar missing,
-                                              const uint32_t fallbackIndex,
-                                              const rive::Font*)
+// [languages] holds a TextLanguageId per fallback font, none for any language.
+EXPORT
+void setFallbackFontLanguages(const uint8_t* languages, uint64_t count)
 {
-    if (fallbackIndex > 1)
+  fallbackFontLanguages = count == 0 || languages == nullptr
+                              ? std::vector<rive::TextLanguageId>()
+                              : std::vector<rive::TextLanguageId>(
+                                    languages,
+                                    languages + count);
+  rive::Font::fallbackFontsChanged();
+}
+
+EXPORT
+uint8_t internLanguage(const char* tag)
+{
+  return tag == nullptr ? rive::TextLanguages::none
+                        : rive::TextLanguages::intern(tag);
+}
+
+// [tags] holds [count] UTF-8 strings, most preferred first.
+EXPORT
+void setSystemLanguages(const char** tags, uint64_t count)
+{
+  std::vector<std::string> languages;
+  languages.reserve((size_t)count);
+  for (uint64_t i = 0; i < count; i++)
+  {
+    if (tags[i] != nullptr)
     {
-        return nullptr;
+      languages.emplace_back(tags[i]);
     }
-    size_t length = fallbackFonts.size();
-    for (size_t i = 0; i < length; i++)
-    {
-        HBFont* font = static_cast<HBFont*>(fallbackFonts[i]);
-        if (font->hasGlyph(missing))
-        {
-            rive::rcp<rive::Font> rcFont = rive::rcp<rive::Font>(font);
-            // because the font was released at load time, we need to give it an
-            // extra ref whenever we bump it to a reference counted pointer.
-            rcFont->ref();
-            return rcFont;
-        }
-    }
+  }
+  setSystemLanguagesFrom(languages);
+}
+
+static rive::rcp<rive::Font> pickFallbackFontForRequest(
+    const rive::Font::FallbackRequest& request)
+{
+  if (request.fallbackIndex > 1)
+  {
     return nullptr;
+  }
+  rive::rcp<rive::Font> rcFont = rive::rcp<rive::Font>(
+      pickFallbackForRequest(fallbackFonts, request));
+  if (rcFont != nullptr)
+  {
+    // because the font was released at load time, we need to give it an
+    // extra ref whenever we bump it to a reference counted pointer.
+    rcFont->ref();
+  }
+  return rcFont;
+}
+
+static rive::rcp<rive::Font> pickFallbackFont(
+    const rive::Unichar missing,
+    const uint32_t fallbackIndex,
+    const rive::Font*)
+{
+  if (fallbackIndex > 1)
+  {
+    return nullptr;
+  }
+  size_t length = fallbackFonts.size();
+  for (size_t i = 0; i < length; i++)
+  {
+    HBFont* font = static_cast<HBFont*>(fallbackFonts[i]);
+    if (font->hasGlyph(missing))
+    {
+      rive::rcp<rive::Font> rcFont = rive::rcp<rive::Font>(font);
+      // because the font was released at load time, we need to give it an
+      // extra ref whenever we bump it to a reference counted pointer.
+      rcFont->ref();
+      return rcFont;
+    }
+  }
+  return nullptr;
 }
 
 EXPORT
 void init()
 {
-    fallbackFonts.clear();
-    rive::Font::gFallbackProc = pickFallbackFont;
+  fallbackFonts.clear();
+  fallbackFontLanguages.clear();
+  rive::Font::gFallbackProc = pickFallbackFont;
+  rive::Font::gFallbackRequestProc = pickFallbackFontForRequest;
+  rive::Font::fallbackFontsChanged();
 }
 
 EXPORT
 rive::SimpleArray<uint32_t>* fontFeatures(rive::Font* font)
 {
-    if (font == nullptr)
-    {
-        return nullptr;
-    }
+  if (font == nullptr)
+  {
+    return nullptr;
+  }
 
-    return new rive::SimpleArray<uint32_t>(font->features());
+  return new rive::SimpleArray<uint32_t>(font->features());
 }
 
 EXPORT void deleteFontFeatures(rive::SimpleArray<uint32_t>* features)
 {
-    delete features;
+  delete features;
 }
 
 // Color glyph (emoji) support.
 
 EXPORT bool fontHasColorGlyphs(rive::Font* font)
 {
-    if (font == nullptr)
-    {
-        return false;
-    }
-    return font->hasColorGlyphs();
+  if (font == nullptr)
+  {
+    return false;
+  }
+  return font->hasColorGlyphs();
 }
 
 EXPORT bool fontIsColorGlyph(rive::Font* font, rive::GlyphID glyphId)
 {
-    if (font == nullptr)
-    {
-        return false;
-    }
-    return font->isColorGlyph(glyphId);
+  if (font == nullptr)
+  {
+    return false;
+  }
+  return font->isColorGlyph(glyphId);
 }
 
 // Serializes all color glyph layers into a flat binary buffer.
 // Uses the shared colorLayerBufferSize/writeColorLayerBuffer format.
 // Returns the buffer pointer and writes the size to *outSize.
 // Caller frees with deleteColorGlyphBuffer.
-EXPORT uint8_t* fontGetColorGlyphLayers(rive::Font* font,
-                                        rive::GlyphID glyphId,
-                                        uint32_t foregroundColor,
-                                        uint32_t* outSize)
+EXPORT uint8_t* fontGetColorGlyphLayers(
+    rive::Font* font,
+    rive::GlyphID glyphId,
+    uint32_t foregroundColor,
+    uint32_t* outSize)
 {
-    if (font == nullptr || outSize == nullptr)
-    {
-        if (outSize)
-            *outSize = 0;
-        return nullptr;
-    }
+  if (font == nullptr || outSize == nullptr)
+  {
+    if (outSize)
+      *outSize = 0;
+    return nullptr;
+  }
 
-    std::vector<rive::Font::ColorGlyphLayer> layers;
-    size_t count =
-        font->getColorLayers(glyphId, layers, (rive::ColorInt)foregroundColor);
-    if (count == 0)
-    {
-        *outSize = 0;
-        return nullptr;
-    }
+  std::vector<rive::Font::ColorGlyphLayer> layers;
+  size_t count = font->getColorLayers(
+      glyphId,
+      layers,
+      (rive::ColorInt)foregroundColor);
+  if (count == 0)
+  {
+    *outSize = 0;
+    return nullptr;
+  }
 
-    size_t totalSize = colorLayerBufferSize(layers);
-    auto* buffer = new uint8_t[totalSize];
-    uint8_t* end = writeColorLayerBuffer(layers, buffer);
+  size_t totalSize = colorLayerBufferSize(layers);
+  auto* buffer = new uint8_t[totalSize];
+  uint8_t* end = writeColorLayerBuffer(layers, buffer);
 
-    *outSize = (uint32_t)(end - buffer);
-    return buffer;
+  *outSize = (uint32_t)(end - buffer);
+  return buffer;
 }
 
 EXPORT void deleteColorGlyphBuffer(uint8_t* buffer) { delete[] buffer; }

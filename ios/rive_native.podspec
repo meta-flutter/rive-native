@@ -19,8 +19,9 @@ Rive Flutter's native macOS plugin.
   # Source files in SPM-compatible directory structure
   s.source_files = "rive_native/Sources/rive_native/**/*.{h,mm}"
   s.public_header_files = "rive_native/Sources/rive_native/include/**/*.h"
+  s.resource_bundles = { "rive_native_privacy" => ["Resources/PrivacyInfo.xcprivacy"] }
   s.dependency "Flutter"
-  s.platform = :ios, "9.0"
+  s.platform = :ios, "13.0"
   s.ios.framework  = ['AudioToolbox', 'AVFAudio']
   # Flutter.framework does not contain a i386 slice.
   # Using SDK-only conditions ensures this works with custom schemes/flavors
@@ -29,8 +30,8 @@ Rive Flutter's native macOS plugin.
                             "USER_HEADER_SEARCH_PATHS" => '"$(PODS_TARGET_SRCROOT)/../native/include"',
                             "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" => "\"$(PODS_TARGET_SRCROOT)/../native/build/iphoneos/bin/#{rive_build_type}\"",
                             "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" => '"$(PODS_TARGET_SRCROOT)/../native/build/iphoneos/bin/emulator"',
-                            "OTHER_LDFLAGS[sdk=iphoneos*]" => "-Wl,-force_load,$(PODS_TARGET_SRCROOT)/../native/build/iphoneos/bin/#{rive_build_type}/librive_native.a -lrive -lrive_pls_renderer -lrive_yoga -lrive_harfbuzz -lrive_sheenbidi -lrive_decoders -llibpng -lzlib -llibjpeg -llibwebp -lminiaudio -lluau_vm -lluau_compiler -lluau_analyzer -lrive_scripting_workspace -lspirv_cross -lbrotli",
-                            "OTHER_LDFLAGS[sdk=iphonesimulator*]" => "-Wl,-force_load,$(PODS_TARGET_SRCROOT)/../native/build/iphoneos/bin/emulator/librive_native.a -lrive -lrive_pls_renderer -lrive_yoga -lrive_harfbuzz -lrive_sheenbidi -lrive_decoders -llibpng -lzlib -llibjpeg -llibwebp -lminiaudio -lluau_vm -lluau_compiler -lluau_analyzer -lrive_scripting_workspace -lspirv_cross -lbrotli",
+                            "OTHER_LDFLAGS[sdk=iphoneos*]" => "-Wl,-force_load,$(PODS_TARGET_SRCROOT)/../native/build/iphoneos/bin/#{rive_build_type}/librive_native.a -lrive -lrive_pls_renderer -lrive_yoga -lrive_harfbuzz -lrive_sheenbidi -lrive_decoders -llibpng -lzlib -llibjpeg -llibwebp -lminiaudio -lluau_vm -lluau_compiler -lluau_analyzer -lrive_scripting_workspace -lrasc_front -lspirv_cross -lbrotli",
+                            "OTHER_LDFLAGS[sdk=iphonesimulator*]" => "-Wl,-force_load,$(PODS_TARGET_SRCROOT)/../native/build/iphoneos/bin/emulator/librive_native.a -lrive -lrive_pls_renderer -lrive_yoga -lrive_harfbuzz -lrive_sheenbidi -lrive_decoders -llibpng -lzlib -llibjpeg -llibwebp -lminiaudio -lluau_vm -lluau_compiler -lluau_analyzer -lrive_scripting_workspace -lrasc_front -lspirv_cross -lbrotli",
                             "CLANG_CXX_LANGUAGE_STANDARD" => "c++17",
                             "CLANG_CXX_LIBRARY" => "libc++" }
 
@@ -52,10 +53,16 @@ Rive Flutter's native macOS plugin.
     echo "[rive_native] You can run the setup manually with:"
     echo "  dart run rive_native:setup --verbose --platform ios"
 
-    # Try to read FLUTTER_ROOT from Generated.xcconfig
+    # Try to read FLUTTER_ROOT and FLUTTER_APPLICATION_PATH from Generated.xcconfig
     GENERATED_XCCONFIG="${SRCROOT}/../Flutter/Generated.xcconfig"
     if [ -f "$GENERATED_XCCONFIG" ]; then
       FLUTTER_ROOT=$(grep FLUTTER_ROOT "$GENERATED_XCCONFIG" | cut -d '=' -f2 | tr -d '[:space:]')
+      # Xcode runs this from Pods/, but `dart run` resolves the app's packages
+      # from its working directory.
+      FLUTTER_APPLICATION_PATH=$(sed -n 's/^FLUTTER_APPLICATION_PATH=//p' "$GENERATED_XCCONFIG")
+      if [ -d "$FLUTTER_APPLICATION_PATH" ]; then
+        cd "$FLUTTER_APPLICATION_PATH"
+      fi
     fi
 
     if [ -n "$FLUTTER_ROOT" ] && [ -x "$FLUTTER_ROOT/bin/dart" ]; then

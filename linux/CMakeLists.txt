@@ -28,7 +28,20 @@ set (CMAKE_CXX_STANDARD 17)
 
 # Define the plugin library target. Its name must not be changed (see comment
 # on PLUGIN_NAME above).
-add_library(${PLUGIN_NAME} SHARED ${PLUGIN_SOURCES} "rive_native_plugin.cpp")
+add_library(${PLUGIN_NAME} SHARED ${PLUGIN_SOURCES} "rive_native_plugin.cpp"
+  "pointer_lock.cpp")
+
+# Locking the pointer on Wayland takes two protocols GTK does not speak.
+# Without the client library the pointer still locks on X11.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+if(WAYLAND_CLIENT_FOUND)
+  target_sources(${PLUGIN_NAME} PRIVATE
+    "wayland/pointer-constraints-unstable-v1-protocol.c"
+    "wayland/relative-pointer-unstable-v1-protocol.c")
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE RIVE_POINTER_LOCK_WAYLAND)
+  target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
 
 # Apply a standard set of build settings that are configured in the
 # application-level CMakeLists.txt. This can be removed for plugins that want
@@ -87,6 +100,7 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE
   rive_yoga
   miniaudio
   rive_scripting_workspace
+  rasc_front
   luau_analyzer
   luau_compiler
   luau_vm
@@ -94,6 +108,8 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE
   brotli
   spirv_cross
   rive_pathops
+  rml
+  rive_codec
   -Wl,--end-group
 )
 

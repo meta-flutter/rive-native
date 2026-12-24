@@ -11,6 +11,9 @@ RUNTIME=
 WASM_SINGLE_THREADED=
 CROSS_COMPILE_OS=
 WITH_MICROPROFILE=
+# luau (default), wasm, or both; selects the scripting backend librive carries.
+SCRIPTING_VM=luau
+MAC_ARCHS="x64 arm64"
 
 unameOut="$(uname -s)"
 case "${unameOut}" in
@@ -91,6 +94,10 @@ for var in "$@"; do
             RUNTIME_PATH="$PWD/../runtime/build"
         fi
     fi
+    if [[ $var = "host-arch" ]]; then
+        # Tests only load the slice they run on.
+        MAC_ARCHS=$(uname -m | sed 's/x86_64/x64/')
+    fi
     if [[ $var = "no-lto" ]]; then
         NO_LTO=--no-lto
     fi
@@ -107,6 +114,9 @@ for var in "$@"; do
     if [[ $var = "microprofile" ]]; then
         WITH_MICROPROFILE=--with_microprofile
     fi
+    if [[ $var == --scripting_vm=* ]]; then
+        SCRIPTING_VM=${var#--scripting_vm=}
+    fi
 done
 
 # Default debug builds to include microprofile support
@@ -116,20 +126,21 @@ fi
 
 if [[ $OS = "wasm" ]]; then
     NO_LTO=--no-lto
-    if [[ ! -f "dependencies/bin/emsdk/emsdk_env.sh" ]]; then
+    # 4.0.23 matches the JS runtime's pin. Anything older ships binaryen 119,
+    # whose wasm-opt rejects the bulk-memory-opt feature rustc now emits.
+    EMSDK_VERSION="${RIVE_EMSDK_PIN:-4.0.23}"
+    EMSDK_DIR="dependencies/bin/emsdk_${EMSDK_VERSION}"
+    if [[ ! -f "${EMSDK_DIR}/emsdk_env.sh" ]]; then
         mkdir -p dependencies/bin
-        pushd dependencies/bin
-        # Pin the emsdk installer to the same release as the toolchain —
-        # emsdk HEAD moves independently (e.g. it now requires Python 3.10+,
-        # which breaks CI runners whose python3 is Xcode's 3.9).
-        git clone --depth 1 --branch 3.1.70 https://github.com/emscripten-core/emsdk.git
-        pushd emsdk
-        ./emsdk install 3.1.70
-        ./emsdk activate 3.1.70
-        popd
+        # Keyed by version so a bump installs beside the old SDK instead of
+        # silently reusing it.
+        git clone --depth 1 --branch "${EMSDK_VERSION}" https://github.com/emscripten-core/emsdk.git "${EMSDK_DIR}"
+        pushd "${EMSDK_DIR}"
+        ./emsdk install "${EMSDK_VERSION}"
+        ./emsdk activate "${EMSDK_VERSION}"
         popd
     fi
-    source ./dependencies/bin/emsdk/emsdk_env.sh
+    source "./${EMSDK_DIR}/emsdk_env.sh"
     # A RIVE_EMSDK_VERSION value of "none" tells build_rive.sh to just use
     # whatever emcc environment is already set up.
     export RIVE_EMSDK_VERSION=none
@@ -139,10 +150,10 @@ if [[ $FLUTTER_RUNTIME = "" ]]; then
     # Building for the editor.
     # Requires cbindgen
     #   cargo install --force cbindgen
-    #   rustup toolchain install nightly-2025-02-10
+    #   rustup toolchain install nightly-2025-03-15
     #   rustup target add x86_64-apple-darwin
     #   rustup target add wasm32-unknown-emscripten
-    #   rustup component add rust-src --toolchain nightly-2025-02-10-aarch64-apple-darwin
+    #   rustup component add rust-src --toolchain nightly-2025-03-15-aarch64-apple-darwin
     # Regenerate C headers from Rust source if needed.
     # (Headers are committed; only regenerate when the Rust API changes.)
     pushd "../../scripting_workspace/formatter"
@@ -170,11 +181,14 @@ if [[ $FLUTTER_RUNTIME = "" ]]; then
     # desktop) in one staticlib, sharing a single Rust runtime to avoid
     # duplicate symbol errors.
     pushd "../../scripting_workspace/rust_ffi"
+    function mac_rust_target() {
+        echo "$(echo $1 | sed 's/x64/x86_64/; s/arm64/aarch64/')-apple-darwin"
+    }
     function build_rust_lib() {
         if [[ $OS = "wasm" ]] && [[ $WASM_SINGLE_THREADED = "" ]]; then
-            RUSTFLAGS="--emit=llvm-ir -C target-feature=+atomics,+bulk-memory,+mutable-globals" cargo +nightly-2025-02-10 build --target $1 --profile minimize_web_threaded -Z build-std=std,panic_abort
+            RUSTFLAGS="--emit=llvm-ir -C target-feature=+atomics,+bulk-memory,+mutable-globals" cargo +nightly-2025-03-15 build --target $1 --profile minimize_web_threaded -Z build-std=std,panic_abort
         elif [[ $OS = "wasm" ]]; then
-            RUSTFLAGS="--emit=llvm-ir -C target-feature=+atomics,+bulk-memory,+mutable-globals" cargo +nightly-2025-02-10 build --target $1 --profile minimize_web -Z build-std=std,panic_abort
+            RUSTFLAGS="--emit=llvm-ir -C target-feature=+atomics,+bulk-memory,+mutable-globals" cargo +nightly-2025-03-15 build --target $1 --profile minimize_web -Z build-std=std,panic_abort
         else
             # Desktop (macOS / Linux / Windows): enable wgsl_ide for
             # multi-error diagnostics, completions, and hover.
@@ -194,9 +208,10 @@ if [[ $FLUTTER_RUNTIME = "" ]]; then
         build_rust_lib wasm32-unknown-emscripten
         export EMCC_CFLAGS=""
     elif [[ $OS = "macosx" ]]; then
-        rustup target add x86_64-apple-darwin 2>/dev/null || true
-        build_rust_lib aarch64-apple-darwin
-        build_rust_lib x86_64-apple-darwin
+        for ARCH in $MAC_ARCHS; do
+            rustup target add $(mac_rust_target $ARCH) 2>/dev/null || true
+            build_rust_lib $(mac_rust_target $ARCH)
+        done
     elif [[ $machine = "windows" ]]; then
         build_rust_lib x86_64-pc-windows-msvc
     elif [[ $machine = "linux" ]]; then
@@ -218,11 +233,22 @@ for var in "$@"; do
     fi
 done
 
+# Flavors keep separate intermediate trees so switching one never trips the
+# premake argument guard; the artifact layout is shared.
+FLAVOR_OUT=
+# The default flavor passes no flag, so trees configured before flavors existed
+# keep their premake arguments.
+SCRIPTING_VM_FLAG=
+if [[ $SCRIPTING_VM != "luau" ]]; then
+    FLAVOR_OUT=_$SCRIPTING_VM
+    SCRIPTING_VM_FLAG=--scripting_vm=$SCRIPTING_VM
+fi
+
 out_dir() {
     if [[ $2 == "wasm" ]]; then
-        echo "out/$CONFIG/$2$EXTRA_OUT"
+        echo "out/$CONFIG/$2$EXTRA_OUT$FLAVOR_OUT"
     else
-        echo "out/$CONFIG/$1/$2$EXTRA_OUT"
+        echo "out/$CONFIG/$1/$2$EXTRA_OUT$FLAVOR_OUT"
     fi
 }
 
@@ -236,6 +262,30 @@ if [[ $FLUTTER_RUNTIME = "" ]]; then
     RIVE_TOOLS=--with_rive_tools
 fi
 
+# The scripting backend. The editor draws Rive content whose scripts are
+# AnimaScript -- the design system the trays are built from is, since
+# trays/editor/core moved off Luau -- and those are a wasm module the WAMR
+# backend runs. Without this the file still loads and every scripted layout
+# in it goes quiet, with one "ScriptAsset doesn't have a generator function"
+# per script and nothing else to say why. `both` keeps the Luau VM beside it,
+# which is what the CLI builds and what Luau scripts still need. Editor-only:
+# the Flutter runtime has no AnimaScript to run and does not want WAMR's size,
+# so gate it on FLUTTER_RUNTIME the way RIVE_TOOLS is.
+RIVE_SCRIPTING_VM=
+if [[ $FLUTTER_RUNTIME = "" ]]; then
+    RIVE_SCRIPTING_VM=--scripting_vm=both
+fi
+
+# One --scripting_vm reaches premake, never two. An explicit --scripting_vm=
+# on the command line is a flavour the caller asked for and wins, keeping its
+# own out tree through FLAVOR_OUT; with nothing asked for, an editor build
+# still needs `both` for the reason above, and keeps the out tree it always
+# had.
+SCRIPTING_VM_SELECT=$SCRIPTING_VM_FLAG
+if [[ -z $SCRIPTING_VM_SELECT ]]; then
+    SCRIPTING_VM_SELECT=$RIVE_SCRIPTING_VM
+fi
+
 # Software decoders for GPU-compressed textures (KTX2: ASTC/ETC2/BC). The
 # editor's GPU backend can't decode every format (e.g. D3D has no ASTC/ETC2),
 # so without these the runtime fails to render compressed textures instead of
@@ -247,7 +297,19 @@ if [[ $FLUTTER_RUNTIME = "" ]]; then
     RIVE_DECODERS="--with_rive_astc_decoder --with_rive_bc_decoder --with_rive_etc_decoder"
 fi
 
-RIVE_NATIVE_PREMAKE_COMMANDS="$WITH_MICROPROFILE --with_rive_canvas --with_rive_scripting --with_objc_exceptions $RIVE_TOOLS --with_rive_text --with_rive_layout --with_rive_audio=$RIVE_AUDIO $CONFIG --variant=$VARIANT $COMPAT $KIND $FLUTTER_RUNTIME $NO_LTO $ASAN $CROSS_COMPILE_OS"
+# Script networking (fetch) is editor-only for now; the Flutter runtime ships
+# without it.
+RIVE_SCRIPTNET=
+if [[ $FLUTTER_RUNTIME = "" ]]; then
+    RIVE_SCRIPTNET=--with_rive_scriptnet
+fi
+
+RIVE_OPUS=
+if [[ $RIVE_AUDIO != "disabled" ]]; then
+    RIVE_OPUS=--with_rive_opus
+fi
+
+RIVE_NATIVE_PREMAKE_COMMANDS="$WITH_MICROPROFILE $SCRIPTING_VM_SELECT --with_rive_canvas --with_rive_scripting --with_objc_exceptions $RIVE_TOOLS --with_rive_path_query --with_rive_text --with_rive_layout --with_rive_audio=$RIVE_AUDIO $RIVE_OPUS $RIVE_SCRIPTNET $CONFIG --variant=$VARIANT $COMPAT $KIND $FLUTTER_RUNTIME $NO_LTO $ASAN $CROSS_COMPILE_OS"
 
 make_rive_native_plugin() {
     local BUILD_OS=$1
@@ -265,17 +327,45 @@ make_rive_native_plugin() {
     $RUNTIME_PATH/build_rive.sh $BUILD_ARCH $CONFIG $RIVE_NATIVE_PREMAKE_COMMANDS $DECODERS $@
 }
 
+# Tools builds publish the bake's binaryen and the Opus decoder, and the wasm
+# and both flavors WAMR, inside librive.a so the podspec, the linux cmake and
+# the artifact layout stay the same across flavors. The merge writes its own
+# archive: ninja updates librive.a in place, so merging into it would keep the
+# last merge's members.
+merge_wamr_into_rive() {
+    local DIR=$1
+    local FULL="$DIR/librive_full.a"
+    cp "$DIR/librive.a" "$FULL"
+    local LIB
+    for LIB in libwamr.a libbinaryen.a librive_opus.a; do
+        if [[ ! -f "$DIR/$LIB" ]]; then
+            continue
+        fi
+        if [[ $machine = "macosx" ]]; then
+            libtool -static -o "$DIR/librive_merged.a" "$FULL" "$DIR/$LIB"
+        else
+            printf 'create %s\naddlib %s\naddlib %s\nsave\nend\n' "$DIR/librive_merged.a" "$FULL" "$DIR/$LIB" | ar -M
+        fi
+        mv "$DIR/librive_merged.a" "$FULL"
+    done
+}
+
+# Publishes $1; $2 names the per arch source when it differs.
 rive_native_lipo_macosx() {
-    ARCH_X64="$(out_dir macosx x64)"
-    ARCH_ARM64="$(out_dir macosx arm64)"
+    local SRC=${2:-$1}
+    local SLICES=()
+    local ARCH
+    for ARCH in $MAC_ARCHS; do
+        SLICES+=(-arch ${ARCH/x64/x86_64} "$(out_dir macosx $ARCH)/$SRC")
+    done
     mkdir -p build/macosx/bin/$CONFIG$EXTRA_OUT
-    lipo -create -arch arm64 $ARCH_ARM64/$1 -arch x86_64 $ARCH_X64/$1 -output build/macosx/bin/$CONFIG$EXTRA_OUT/$1
+    lipo -create "${SLICES[@]}" -output build/macosx/bin/$CONFIG$EXTRA_OUT/$1
     du -hs build/macosx/bin/$CONFIG$EXTRA_OUT/$1
 }
 
 # Gen compile commands
 if [[ $OS != "wasm" ]]; then
-    $RUNTIME_PATH/build_rive.sh compdb $FLUTTER_RUNTIME $CROSS_COMPILE_OS --variant=$VARIANT
+    $RUNTIME_PATH/build_rive.sh compdb $FLUTTER_RUNTIME $RIVE_SCRIPTNET $CROSS_COMPILE_OS --variant=$VARIANT
 fi
 # Generate project files.
 
@@ -283,49 +373,52 @@ if [[ $OS = "wasm" ]]; then
     # ninja does not track the emcc --pre-js/--post-js glue as a dependency of
     # rive_native.js, so a glue-only change leaves a stale link ("ninja: no
     # work to do"). Force the relink when the glue is newer than the output.
-    WASM_OUT="out/$CONFIG/$OS$EXTRA_OUT"
-    for glue in platform/wasm/init.js platform/wasm/scripting_work_callbacks.js platform/wasm/externs.js; do
+    WASM_OUT="$(out_dir $machine wasm)"
+    for glue in platform/wasm/init.js platform/wasm/script_fetch.js platform/wasm/scripting_work_callbacks.js platform/wasm/externs.js ../../runtime/src/wasm/web/rive_scripting_pre.js ../../runtime/src/wasm/web/rive_scripting_tools_pre.js ../../runtime/src/wasm/web/rive_audio_worklet_pre.js ../../runtime/src/wasm/web/rive_scene_pre.js ../../runtime/src/wasm/web/rive_scene_extern.js platform/wasm/scene_factory_extern.js; do
         if [[ -f "$WASM_OUT/rive_native.js" && "$glue" -nt "$WASM_OUT/rive_native.js" ]]; then
             echo "wasm glue $glue changed; forcing relink"
             rm -f "$WASM_OUT/rive_native.js" "$WASM_OUT/rive_native.wasm"
             break
         fi
     done
-    make_rive_native_plugin $machine wasm --no-rive-decoders
+    # With threads, a file a script decodes can run in a Worker of its own.
+    make_rive_native_plugin $machine wasm --no-rive-decoders --with_rive_process_isolation
     if [[ -f "../../editor/web/index.html" ]]; then
         EDITOR_WEB=../../editor/web/$OS$EXTRA_OUT/
         mkdir -p $EDITOR_WEB
-        cp out/$CONFIG/$OS$EXTRA_OUT/rive_native.js $EDITOR_WEB
-        cp out/$CONFIG/$OS$EXTRA_OUT/rive_native.wasm $EDITOR_WEB
+        cp $WASM_OUT/rive_native.js $EDITOR_WEB
+        cp $WASM_OUT/rive_native.wasm $EDITOR_WEB
     fi
     mkdir -p wasm/$OS$EXTRA_OUT
-    cp out/$CONFIG/$OS$EXTRA_OUT/rive_native.js wasm/$OS$EXTRA_OUT
-    cp out/$CONFIG/$OS$EXTRA_OUT/rive_native.wasm wasm/$OS$EXTRA_OUT
+    cp $WASM_OUT/rive_native.js wasm/$OS$EXTRA_OUT
+    cp $WASM_OUT/rive_native.wasm wasm/$OS$EXTRA_OUT
 
 elif [[ $OS = "android" ]]; then
+    # --with_vulkan compiles in the opt-in Vulkan backend. libvulkan is
+    # dlopen()ed, so the library still loads without a Vulkan driver.
     # arm
-    make_rive_native_plugin android arm --shared
+    make_rive_native_plugin android arm --shared --with_vulkan
     OUT_DIR="$(out_dir android arm)"
     TARGET_DIR=../android/src/main/jniLibs/armeabi-v7a/
     mkdir -p $TARGET_DIR
     cp $OUT_DIR/librive_native.so $TARGET_DIR
 
     # arm64
-    make_rive_native_plugin android arm64 --shared
+    make_rive_native_plugin android arm64 --shared --with_vulkan
     OUT_DIR="$(out_dir android arm64)"
     TARGET_DIR=../android/src/main/jniLibs/arm64-v8a
     mkdir -p $TARGET_DIR
     cp $OUT_DIR/librive_native.so $TARGET_DIR
 
     # x86
-    make_rive_native_plugin android x86 --shared
+    make_rive_native_plugin android x86 --shared --with_vulkan
     OUT_DIR="$(out_dir android x86)"
     TARGET_DIR=../android/src/main/jniLibs/x86/
     mkdir -p $TARGET_DIR
     cp $OUT_DIR/librive_native.so $TARGET_DIR
 
     # x86_64
-    make_rive_native_plugin android x64 --shared
+    make_rive_native_plugin android x64 --shared --with_vulkan
     OUT_DIR="$(out_dir android x64)"
     TARGET_DIR=../android/src/main/jniLibs/x86_64/
     mkdir -p $TARGET_DIR
@@ -365,7 +458,10 @@ elif [[ $machine = "linux" ]]; then
             # Remove scripting marker if it exists from a previous editor build
             rm -f ../linux/rive_marker_linux_scripting
         fi
+        merge_wamr_into_rive "$(out_dir $machine $LINUX_ARCH)"
         cp -R $(out_dir $machine $LINUX_ARCH)/*.a $COPY_TO
+        mv $COPY_TO/librive_full.a $COPY_TO/librive.a
+        rm -f $COPY_TO/libwamr.a $COPY_TO/libbinaryen.a $COPY_TO/librive_opus.a
         du -hs $COPY_TO/librive_native.a
         du -hs $COPY_TO/librive_harfbuzz.a
         du -hs $COPY_TO/librive_pls_renderer.a
@@ -407,19 +503,21 @@ elif [[ $machine = "macosx" ]]; then
             TARGET_DIR+="$CONFIG"
         fi
         mkdir -p $TARGET_DIR
+        merge_wamr_into_rive "$OUT_DIR"
         cp $OUT_DIR/librive_native.a $TARGET_DIR
         cp $OUT_DIR/librive_harfbuzz.a $TARGET_DIR
         cp $OUT_DIR/librive_pls_renderer.a $TARGET_DIR
         cp $OUT_DIR/librive_sheenbidi.a $TARGET_DIR
         cp $OUT_DIR/libminiaudio.a $TARGET_DIR
         cp $OUT_DIR/librive_decoders.a $TARGET_DIR
-        cp $OUT_DIR/librive.a $TARGET_DIR
+        cp $OUT_DIR/librive_full.a $TARGET_DIR/librive.a
         cp $OUT_DIR/librive_yoga.a $TARGET_DIR
         cp $OUT_DIR/liblibpng.a $TARGET_DIR
         cp $OUT_DIR/libzlib.a $TARGET_DIR
         cp $OUT_DIR/liblibjpeg.a $TARGET_DIR
         cp $OUT_DIR/liblibwebp.a $TARGET_DIR
         cp $OUT_DIR/librive_scripting_workspace.a $TARGET_DIR
+        cp $OUT_DIR/librasc_front.a $TARGET_DIR
         cp $OUT_DIR/libspirv_cross.a $TARGET_DIR
         cp $OUT_DIR/libluau_vm.a $TARGET_DIR
         cp $OUT_DIR/libluau_compiler.a $TARGET_DIR
@@ -432,8 +530,9 @@ elif [[ $machine = "macosx" ]]; then
         touch ../ios/rive_marker_ios_development
 
     else
-        make_rive_native_plugin macosx x64
-        make_rive_native_plugin macosx arm64
+        for ARCH in $MAC_ARCHS; do
+            make_rive_native_plugin macosx $ARCH
+        done
 
         if [[ $KIND = "--shared" ]]; then
             rive_native_lipo_macosx librive_native.dylib
@@ -442,25 +541,42 @@ elif [[ $machine = "macosx" ]]; then
                 # When building for the editor the stylua lib is the real one
                 # built via the Rust toolchain. So we need to copy the static
                 # libraries to let the rest of the system behave the same.
-                cp ../../scripting_workspace/target/x86_64-apple-darwin/minimize/librust_ffi.a $(out_dir macosx x64)
-                cp ../../scripting_workspace/target/aarch64-apple-darwin/minimize/librust_ffi.a $(out_dir macosx arm64)
+                for ARCH in $MAC_ARCHS; do
+                    cp ../../scripting_workspace/target/$(mac_rust_target $ARCH)/minimize/librust_ffi.a $(out_dir macosx $ARCH)
+                done
                 #else
                 # When building for the flutter runtime our same premake config
                 # builds stub stylua libs, so we have nothing else to do here.
             fi
+            for ARCH in $MAC_ARCHS; do
+                merge_wamr_into_rive "$(out_dir macosx $ARCH)"
+            done
             rive_native_lipo_macosx librive_native.a
             rive_native_lipo_macosx librive_harfbuzz.a
             rive_native_lipo_macosx librive_pls_renderer.a
             rive_native_lipo_macosx librive_sheenbidi.a
             rive_native_lipo_macosx libminiaudio.a
             rive_native_lipo_macosx librive_decoders.a
-            rive_native_lipo_macosx librive.a
+            rive_native_lipo_macosx librive.a librive_full.a
             rive_native_lipo_macosx librive_yoga.a
             rive_native_lipo_macosx liblibpng.a
             rive_native_lipo_macosx libzlib.a
             rive_native_lipo_macosx liblibjpeg.a
             rive_native_lipo_macosx liblibwebp.a
             rive_native_lipo_macosx librive_scripting_workspace.a
+            rive_native_lipo_macosx librasc_front.a
+            # WAMR: what runs a .riv's AnimaScript modules, built because of
+            # --scripting_vm=both above. The podspec force-loads the list
+            # beside this one, so a lib missing here is a link error there.
+            #
+            # Only an editor build asks for that VM -- a runtime one is gated
+            # out of it above -- so this is here when it was built and not
+            # otherwise, the way `merge_wamr_into_rive` already treats it.
+            # Unguarded, lipo stops the whole publishing build on a library
+            # that was never meant to exist.
+            if [[ -f "$(out_dir macosx $ARCH)/libwamr.a" ]]; then
+                rive_native_lipo_macosx libwamr.a
+            fi
             rive_native_lipo_macosx libspirv_cross.a
             rive_native_lipo_macosx libluau_vm.a
             rive_native_lipo_macosx libluau_compiler.a
@@ -470,6 +586,10 @@ elif [[ $machine = "macosx" ]]; then
             # Boolean path operations (real lib for the editor, dummy stub
             # in flutter_runtime builds -- same pattern as luau/rust_ffi).
             rive_native_lipo_macosx librive_pathops.a
+            # Markup conversion behind .rml export (real lib for the editor,
+            # dummy stub in flutter_runtime builds).
+            rive_native_lipo_macosx librml.a
+            rive_native_lipo_macosx librive_codec.a
             # To ensure that the macos podspec file does not overwrite the binaries by downloading them from our bucket
             touch ../macos/rive_marker_macos_development
         fi
@@ -484,7 +604,7 @@ elif [[ $machine = "windows" ]]; then
     fi
     export RIVE_OUT=$(out_dir windows x64)
 
-    $RUNTIME_PATH/build_rive.sh $ACTUAL_CONFIG x64 $FLUTTER_RUNTIME --variant=$VARIANT $USE_DEFAULT_RUNTIME $WITH_MICROPROFILE --with_rive_canvas --with_rive_scripting $RIVE_TOOLS $RIVE_DECODERS --with_rive_text --with_rive_layout --with_rive_audio=$RIVE_AUDIO --config=$ACTUAL_CONFIG --out=$(out_dir windows x64) --shared
+    $RUNTIME_PATH/build_rive.sh $ACTUAL_CONFIG x64 $FLUTTER_RUNTIME --variant=$VARIANT $USE_DEFAULT_RUNTIME $WITH_MICROPROFILE $SCRIPTING_VM_SELECT --with_rive_canvas --with_rive_scripting $RIVE_TOOLS --with_rive_path_query $RIVE_DECODERS --with_rive_text --with_rive_layout --with_rive_audio=$RIVE_AUDIO $RIVE_OPUS $RIVE_SCRIPTNET --config=$ACTUAL_CONFIG --out=$(out_dir windows x64) --shared
     pushd $(out_dir windows x64)
     msbuild.exe rive.sln -m:$NUMBER_OF_PROCESSORS
     popd

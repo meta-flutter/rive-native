@@ -7,13 +7,15 @@ OUT := out/generated
 FLAGS :=
 
 ## Shader minification.
-MINIFY_INPUTS := $(wildcard *.glsl) $(wildcard *.vert) $(wildcard *.frag)
+MINIFY_INPUTS := $(wildcard *.glsl) $(wildcard *.vert) $(wildcard *.frag) \
+                 $(wildcard *.comp)
 MINIFY_EXPORT_OUTPUTS := $(addprefix $(OUT)/, $(addsuffix .exports.h, $(MINIFY_INPUTS)))
 MINIFY_GLSL_OUTPUTS := $(addprefix $(OUT)/,\
                          $(patsubst %.glsl, %.minified.glsl,\
                          $(patsubst %.vert, %.minified.vert,\
                          $(patsubst %.frag, %.minified.frag,\
-                           $(MINIFY_INPUTS)))))
+                         $(patsubst %.comp, %.minified.comp,\
+                           $(MINIFY_INPUTS))))))
 MINIFY_HPP_OUTPUTS := $(addprefix $(OUT)/, $(addsuffix .hpp, $(MINIFY_INPUTS)))
 MINIFY_OUTPUTS := $(MINIFY_EXPORT_OUTPUTS) $(MINIFY_GLSL_OUTPUTS) $(MINIFY_HPP_OUTPUTS)
 MINIFY_STAMP := $(OUT)/glsl.stamp
@@ -151,10 +153,12 @@ $(OUT)/rive_renderer_appletvsimulator.metallib.c: $(OUT)/ios/rive_renderer_apple
 $(OUT)/spirv/.: | $(OUT)/.
 	@mkdir -p $@
 
-# All glsl source files that need to be built
-SPIRV_STANDARD_INPUTS := $(wildcard spirv/*.main) \
+# All glsl source files that need to be built. Vulkan tessellates with compute,
+# so tessellate.main is only built for WebGPU (below).
+SPIRV_STANDARD_INPUTS := $(filter-out spirv/tessellate.main,$(wildcard spirv/*.main)) \
 				 $(wildcard spirv/*.vert) \
-				 $(wildcard spirv/*.frag)
+				 $(wildcard spirv/*.frag) \
+				 $(wildcard spirv/*.comp)
 
 # WebGPU needs some additional shaders to be built specifically for it,
 # to ensure the proper sampler binding set is used.
@@ -175,14 +179,6 @@ SPIRV_CLOCKWISE_INPUTS := \
     spirv/draw_clockwise_clip_interior_triangles.main \
     spirv/draw_clockwise_atlas_blit.main \
     spirv/draw_clockwise_image_mesh.main \
-    spirv/draw_clockwise_atomic_path.main \
-    spirv/draw_clockwise_atomic_interior_triangles.main \
-    spirv/draw_clockwise_atomic_atlas_blit.main \
-    spirv/draw_clockwise_atomic_image_mesh.main \
-    spirv/init_clockwise_atomic_workaround.frag \
-    spirv/draw_clockwise_atomic_clip.frag \
-    spirv/draw_clockwise_atomic_clip_interior_triangles.frag \
-    spirv/clear_clockwise_atomic_clip.main \
 
 # Atomic shaders need separate builds with FIXED_FUNCTION_COLOR_OUTPUT, as well
 # as builds for WebGPU.
@@ -198,17 +194,26 @@ SPIRV_DRAW_ATOMIC_INPUTS := \
 # MSAA shaders need separate builds with FIXED_FUNCTION_COLOR_OUTPUT and/or
 # DISABLE_CLIP_DISTANCE_FOR_UBERSHADERS, as well as builds for WebGPU.
 SPIRV_DRAW_MSAA_INPUTS := \
-    spirv/draw_msaa_atlas_blit.main \
-    spirv/draw_msaa_image_mesh.main \
-    spirv/draw_msaa_path.main \
-    spirv/draw_msaa_stencil.main \
+    spirv/draw_depthstencil_path.main \
+    spirv/draw_depthstencil_atlas_blit.main \
+    spirv/draw_depthstencil_image_mesh.main \
+    spirv/draw_depthstencil_triangles_nocolor.main \
+
+# MSAA advanced blend reads the color attachment via 'subpassInputMS', which is
+# an entirely different type than 'subpassInput' and requires its own build.
+# NOTE: At the time these were added, they cost us 66KB, or +16% the embedded
+# .spv size on android (which excludes atomic modes).
+SPIRV_DRAW_MSAA_DST_READ_INPUTS := \
+    spirv/draw_depthstencil_path.main \
+    spirv/draw_depthstencil_atlas_blit.main \
+    spirv/draw_depthstencil_image_mesh.main \
 
 # WebGPU (compatibility mode) doesn't always support storage buffers in the
 # vertex shader. These files specifically need WebGPU "nossbo" build variants
 # that polyfill the buffers via textures.
 WEBGPU_NOSSBO_NOCLIPDISTANCE_INPUTS := \
-    spirv/draw_msaa_path.main \
-    spirv/draw_msaa_atlas_blit.main
+    spirv/draw_depthstencil_path.main \
+    spirv/draw_depthstencil_atlas_blit.main
 WEBGPU_NOSSBO_INPUTS := \
     $(WEBGPU_NOSSBO_NOCLIPDISTANCE_INPUTS) \
     spirv/tessellate.main \
@@ -219,10 +224,10 @@ spirv_typed_filename = $(basename $1).$2
 spirv_out_filename_no_ext = $(OUT)/$(call spirv_typed_filename,$1,$2)
 spirv_type = $(lastword $(subst _, ,$2))
 spirv_is_vert = $(findstring vert,$(spirv_type))
+spirv_is_comp = $(findstring comp,$(spirv_type))
 spirv_is_webgpu = $(findstring webgpu,$2)
-spirv_is_atomic_or_clockwise_atomic = $(findstring atomic,$1)
-spirv_is_not_clockwise_atomic = $(if $(findstring clockwise_atomic,$1),,1)
-spirv_is_clockwise = $(and $(findstring clockwise,$1), $(call spirv_is_not_clockwise_atomic,$1))
+spirv_is_atomic = $(findstring atomic,$1)
+spirv_is_clockwise = $(findstring clockwise,$1)
 
 ## SPIR-V Optimizer settings
 
@@ -233,9 +238,9 @@ spirv_is_clockwise = $(and $(findstring clockwise,$1), $(call spirv_is_not_clock
 ## without those, the pipelines on the affected devices will fail to link. However, we can do
 ## more optimizations while we're here, which will reduce the binary size.
 
-## Vertex shaders can be optimized using the standard "optimize for performance" option
-## with no known issues
-SPIRV_STANDARD_VERT_OPT_PARAMS = -O
+## Vertex and compute shaders use spirv-opt's standard "optimize for performance"
+## option, with no known issues.
+SPIRV_STANDARD_OPT_PARAMS = -O
 
 ## Fragment shaders are a bit different: This is mostly a copy of the settings that spirv-opt
 ## reports for "-O" except with the --simplify-instructions option removed, which causes many
@@ -254,7 +259,7 @@ SPIRV_STANDARD_VERT_OPT_PARAMS = -O
 ## to get consistent fragment shader optimizations.
 spirv_frag_opt_params = \
 	$(if $(spirv_is_webgpu),-O, \
-		$(if $(spirv_is_atomic_or_clockwise_atomic), \
+		$(if $(spirv_is_atomic), \
 			--preserve-bindings \
 			--preserve-interface \
 			--wrap-opkill \
@@ -323,14 +328,12 @@ spirv_frag_params = $(if $(spirv_is_webgpu), \
 						-DPLS_IMPL_STORAGE_TEXTURE, \
 						-DPLS_IMPL_SUBPASS_LOAD))
 
-## Vertex shaders get the standard optimizations.
-## Fragment shaders get the adreno workaround options if they're in the workaround list
-## or they'll get the "atomic"
+## Fragment shaders get the workaround options above. Other stages get the
+## standard optimizations.
 spirv_opt_params = \
-	$(if $(spirv_is_vert), \
-		$(SPIRV_STANDARD_VERT_OPT_PARAMS), \
-		$(spirv_frag_opt_params) \
-	) \
+	$(if $(or $(spirv_is_vert),$(spirv_is_comp)), \
+		$(SPIRV_STANDARD_OPT_PARAMS), \
+		$(spirv_frag_opt_params))
 
 
 ## The rules/outputs for a given input/output pair
@@ -339,7 +342,8 @@ spirv_opt_params = \
 define spirv_list_rule
   $(spirv_out_filename_no_ext).spv: $1 $(MINIFY_STAMP) | $(OUT)/spirv/.
 	@glslangValidator -S $(spirv_type) -DTARGET_SPIRV \
-		$(if $(spirv_is_vert), -DVERTEX, -DFRAGMENT $(spirv_frag_params)) \
+		$(if $(spirv_is_comp), -DCOMPUTE, \
+			$(if $(spirv_is_vert), -DVERTEX, -DFRAGMENT $(spirv_frag_params))) \
 		-I$(OUT)  -V $3 -o $(spirv_out_filename_no_ext).spv.unoptimized $1
 	@spirv-opt --preserve-bindings --preserve-interface $(spirv_opt_params) \
 		$(spirv_out_filename_no_ext).spv.unoptimized -o $(spirv_out_filename_no_ext).spv
@@ -352,20 +356,24 @@ define spirv_list_rule
   SPIRV_OUTPUTS_HEADERS += $(spirv_out_filename_no_ext).h
 endef
 
+## Inputs from list $2 to build for stage $1 (vert, frag or comp). .main files
+## build as vert and frag, and other files only as the stage their extension
+## names.
+spirv_inputs_for_stage = $(filter $(if $(filter comp,$1),,%.main) %.$1,$2)
+
 ## Make a set of rules for a given set of files and output types
 ## Usage: $(eval $(call make_spirv_rules, LIST_OF_INPUT_FILES, LIST_OF_OUTPUT_TYPES [, ADDITIONAL_COMPILE_OPTIONS]))
 ##   Where LIST_OF_OUTPUT_TYPES can contain one or more of entries like "vert" or "frag" or "fixedcolor_frag"
 define make_spirv_rules
-    ## Note that the inner foreach will filter out ".frag" files from the list for any vert targets, and vice versa.
     $(foreach type,$2,\
-        $(foreach file,$(filter-out %.$(if $(findstring vert, $(type)),frag,vert),$1),\
+        $(foreach file,$(call spirv_inputs_for_stage,$(lastword $(subst _, ,$(type))),$1),\
             $(eval $(call spirv_list_rule,$(file),$(type),$3))\
         )\
     )
 endef
 
-## All .main/vert/frag files should build
-$(eval $(call make_spirv_rules, $(SPIRV_STANDARD_INPUTS), vert frag))
+## All .main/vert/frag/comp files should build
+$(eval $(call make_spirv_rules, $(SPIRV_STANDARD_INPUTS), vert frag comp))
 
 SPIRV_COMMON_WEBGPU_PARAMS = -DTARGET_WGSL -DUSE_WEBGPU_SAMPLERS
 
@@ -377,6 +385,10 @@ $(eval $(call make_spirv_rules, \
     $(SPIRV_DRAW_MSAA_INPUTS), \
     fixedcolor_frag, \
     -DFIXED_FUNCTION_COLOR_OUTPUT))
+$(eval $(call make_spirv_rules, \
+    $(SPIRV_DRAW_MSAA_DST_READ_INPUTS), \
+    msaa_frag, \
+    -DMSAA_DST_COLOR))
 $(eval $(call make_spirv_rules, \
     $(SPIRV_WEBGPU_INPUTS) \
     $(SPIRV_DRAW_ATOMIC_INPUTS) \
@@ -427,8 +439,8 @@ WGSL_OUTPUTS := \
                  %.webgpu_frag.spv \
                  %.webgpu_fixedcolor_frag.spv, \
                  $(SPIRV_OUTPUTS_BINARY))) \
-    $(OUT)/wgsl/draw_msaa_stencil.vert.wgsl \
-    $(OUT)/wgsl/draw_msaa_stencil.frag.wgsl \
+    $(OUT)/wgsl/draw_depthstencil_triangles_nocolor.vert.wgsl \
+    $(OUT)/wgsl/draw_depthstencil_triangles_nocolor.frag.wgsl \
     $(OUT)/wgsl/color_ramp.vert.wgsl \
     $(OUT)/wgsl/color_ramp.frag.wgsl
 
@@ -465,8 +477,6 @@ $(OUT)/wgsl/%.hpp: $(OUT)/wgsl/%.wgsl wgsl_to_header.py | $(OUT)/wgsl/.
 wgsl: $(WGSL_HEADER_OUTPUTS)
 
 ## d3d compilation.
-.PHONY: $(OUT)/d3d/render_atlas.frag.h
-
 $(OUT)/d3d/.: | $(OUT)/.
 	@mkdir -p $@
 
@@ -475,16 +485,22 @@ FXC_DEBUG_FLAG := $(if $(filter --human-readable,$(FLAGS)),/Zi,)
 
 D3D_OUTPUTS := \
 	 $(OUT)/d3d/root.sig.h \
-	 $(addprefix $(OUT)/, $(patsubst %.hlsl, %.vert.h, $(wildcard d3d/*.hlsl))) \
-	 $(addprefix $(OUT)/, $(patsubst %.hlsl, %.frag.h, $(wildcard d3d/*.hlsl))) \
-	 $(OUT)/d3d/render_atlas_stroke.frag.h\
-	 $(OUT)/d3d/render_atlas_fill.frag.h\
+	 $(OUT)/d3d/tess_compute_root.sig.h \
+	 $(OUT)/d3d/color_ramp.vert.h \
+	 $(OUT)/d3d/color_ramp.frag.h \
+	 $(OUT)/d3d/render_atlas.vert.h \
+	 $(OUT)/d3d/render_atlas_stroke.frag.h \
+	 $(OUT)/d3d/render_atlas_fill.frag.h \
+	 $(OUT)/d3d/tessellate.comp.h
 
 $(OUT)/d3d/%.vert.h: d3d/%.hlsl $(MINIFY_STAMP) | $(OUT)/d3d/.
 	@fxc /D VERTEX /I $(OUT) $(FXC_DEBUG_FLAG) /T vs_5_0 /Fh $@ $<
 
 $(OUT)/d3d/%.frag.h: d3d/%.hlsl $(MINIFY_STAMP) | $(OUT)/d3d/.
 	@fxc /D FRAGMENT /I $(OUT) $(FXC_DEBUG_FLAG) /T ps_5_0 /Fh  $@ $<
+
+$(OUT)/d3d/%.comp.h: d3d/%.hlsl $(MINIFY_STAMP) | $(OUT)/d3d/.
+	@fxc /D COMPUTE /I $(OUT) $(FXC_DEBUG_FLAG) /T cs_5_0 /Fh $@ $<
 
 $(OUT)/d3d/render_atlas_stroke.frag.h: d3d/render_atlas.hlsl $(MINIFY_STAMP) | $(OUT)/d3d/.
 	@fxc /D FRAGMENT /D ATLAS_FEATHERED_STROKE $(FXC_DEBUG_FLAG)  /I $(OUT) /T ps_5_0 /Fh  $@ $<
@@ -494,6 +510,9 @@ $(OUT)/d3d/render_atlas_fill.frag.h: d3d/render_atlas.hlsl $(MINIFY_STAMP) | $(O
 
 $(OUT)/d3d/root.sig.h: d3d/root.sig | $(OUT)/d3d/.
 	@fxc /I $(OUT) /T rootsig_1_1 /E ROOT_SIG /Fh   $@ $<
+
+$(OUT)/d3d/tess_compute_root.sig.h: d3d/root.sig | $(OUT)/d3d/.
+	@fxc /I $(OUT) /T rootsig_1_1 /E TESS_COMPUTE_ROOT_SIG /Fh   $@ $<
 
 d3d: $(D3D_OUTPUTS)
 

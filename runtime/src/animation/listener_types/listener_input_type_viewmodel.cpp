@@ -5,16 +5,18 @@ using namespace rive;
 void ListenerInputTypeViewModel::decodeViewModelPathIds(
     Span<const uint8_t> value)
 {
-    decodeDataBindPath(value);
+  decodeDataBindPath(value);
 }
 
 void ListenerInputTypeViewModel::copyViewModelPathIds(
     const ListenerInputTypeViewModelBase& object)
 {
-    copyDataBindPath(object.as<ListenerInputTypeViewModel>()->dataBindPath());
+  copyDataBindPath(object.as<ListenerInputTypeViewModel>()->dataBindPath());
 }
 
 std::vector<uint32_t> ListenerInputTypeViewModel::viewModelPathIdsBuffer() const
 {
-    return dataBindPath()->path();
+  // No path is exported when the listener has none.
+  auto path = dataBindPath();
+  return path == nullptr ? std::vector<uint32_t>() : path->path();
 }

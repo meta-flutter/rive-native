@@ -24,7 +24,19 @@ allprojects {
 }
 
 apply plugin: "com.android.library"
-apply plugin: "kotlin-android"
+
+// AGP 9 compiles Kotlin itself unless android.builtInKotlin=false, and while it
+// does, applying the Kotlin Gradle Plugin (KGP) fails the build. So this module
+// applies KGP only when built-in Kotlin is off: below AGP 9, or on AGP 9 with
+// the opt-out.
+// pluginManager.apply rather than `apply plugin:`, because Flutter warns about
+// every plugin whose build file text matches `apply plugin: "kotlin-android"`.
+def agpMajorVersion = androidComponents.pluginVersion.major
+def builtInKotlin = agpMajorVersion >= 9 &&
+    providers.gradleProperty("android.builtInKotlin").getOrElse("true").toBoolean()
+if (!builtInKotlin) {
+    pluginManager.apply("kotlin-android")
+}
 
 android {
     if (project.android.hasProperty("namespace")) {
@@ -46,10 +58,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_11
-    }
-
     sourceSets {
         main.java.srcDirs += "src/main/kotlin"
         test.java.srcDirs += "src/test/kotlin"
@@ -58,6 +66,26 @@ android {
     defaultConfig {
         minSdk = 21
     }
+}
+
+// Kotlin must target Java 11 like compileOptions; left alone, KGP targets the
+// build JDK and the compile fails. Hosts below AGP 9 can run a KGP older than
+// 2.0, which has only `kotlinOptions`; AGP 9 brings KGP 2.2.10 or newer, which
+// has `kotlin.compilerOptions`.
+if (agpMajorVersion < 9) {
+    android.kotlinOptions {
+        jvmTarget = JavaVersion.VERSION_11
+    }
+} else {
+    kotlin {
+        compilerOptions {
+            jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11
+        }
+    }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }
 
 // Task to run rive_native setup before building
@@ -111,30 +139,56 @@ tasks.register('runRiveNativeSetup', Exec) {
 
     def isWindows = System.getProperty("os.name").toLowerCase().contains("windows")
 
-    // Use shell to find and execute dart (shell has access to PATH)
-    if (isWindows) {
-        executable "cmd"
-        args "/C", "dart", "run", "rive_native:setup", "--verbose", "-p", "android"
+    // Use the dart of the Flutter SDK building the app: IDE-launched builds,
+    // FVM and CI often have no `dart` on PATH, or a different one.
+    // See: https://github.com/rive-app/rive-flutter/issues/646
+    def rootProjectDir = project.rootProject.projectDir
+    def localProperties = new Properties()
+    def localPropertiesFile = new File(rootProjectDir, "local.properties")
+    if (localPropertiesFile.exists()) {
+        localPropertiesFile.withInputStream { localProperties.load(it) }
+    }
+    // `flutter-root` is what the Flutter tool passes to AAR/add-to-app builds.
+    def flutterRoots = [
+        project.findProperty("flutter.sdk"),
+        project.findProperty("flutter-root"),
+        localProperties.getProperty("flutter.sdk"),
+        System.getenv("FLUTTER_ROOT"),
+    ]
+    def dartExecutable = flutterRoots.findAll { it }
+        .collect { new File(it.toString().trim(), isWindows ? "bin/dart.bat" : "bin/dart") }
+        .find { it.exists() }?.absolutePath
+
+    def setupArgs = ["run", "rive_native:setup", "--verbose", "-p", "android"]
+    if (dartExecutable != null) {
+        executable dartExecutable
+        args setupArgs
     } else {
-        executable "sh"
-        args "-c", "dart run rive_native:setup --verbose -p android"
+        // Last resort: look dart up on PATH through a shell.
+        executable isWindows ? "cmd" : "sh"
+        args isWindows
+            ? ["/C", "dart"] + setupArgs
+            : ["-c", "dart " + setupArgs.join(" ")]
     }
 
     doFirst {
         logger.lifecycle("rive_native: Running setup command from: ${workingDir}")
-        if (isWindows) {
-            logger.lifecycle("rive_native: Using cmd to execute dart command")
-        } else {
-            logger.lifecycle("rive_native: Using sh to execute dart command")
-        }
+        logger.lifecycle("rive_native: Using dart from ${dartExecutable ?: 'PATH (Flutter SDK not found)'}")
     }
+
+    // Checked in doLast so a dart that could not be found says what to do.
+    ignoreExitValue = true
 
     doLast {
+        def exitValue = executionResult.get().exitValue
+        if (exitValue != 0) {
+            def hint = dartExecutable != null
+                ? "Run it manually to see the failure: ${dartExecutable} ${setupArgs.join(' ')}"
+                : "dart was looked up on PATH because the Flutter SDK could not be located. Set `flutter.sdk` in ${rootProjectDir}/local.properties, or the FLUTTER_ROOT environment variable, to your Flutter SDK."
+            throw new GradleException("rive_native: setup failed with exit code ${exitValue} (working directory: ${workingDir}).\n${hint}")
+        }
         logger.lifecycle("rive_native: Setup command completed successfully")
     }
-
-    // Ignore exit value to allow better error messages
-    ignoreExitValue = false
 }
 
 

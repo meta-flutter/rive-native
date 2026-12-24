@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:convert';
 
 import 'dart:async';
+import 'package:archive/archive_io.dart';
+import 'package:meta/meta.dart';
 import 'package:path/path.dart' as path;
 import 'package:http/http.dart' as http;
 import 'package:args/args.dart';
@@ -16,39 +18,53 @@ const flagClean = 'clean';
 const flagVerbose = 'verbose';
 const flagPlatform = 'platform';
 
+/// Platforms this script manages libraries for.
+///
+/// Web is deliberately absent: on web `rive_native` loads its WebAssembly
+/// module at runtime from a CDN, so there is nothing to download or place in
+/// the package.
 enum TargetPlatform {
   android,
   ios,
   macos,
   windows,
   linux,
-  web,
 }
 
 // Global state
 bool verboseDebugEnabled = false;
 
+ArgParser createArgParser() => ArgParser()
+  ..addFlag(flagBuild,
+      negatable: false,
+      abbr: 'b',
+      help: 'Build libraries instead of downloading')
+  ..addFlag(flagClean,
+      negatable: false, abbr: 'c', help: 'Clean the provided platforms')
+  ..addFlag(flagVerbose,
+      negatable: false, abbr: 'v', help: 'Enable verbose logging')
+  ..addFlag('help',
+      negatable: false, abbr: 'h', help: 'Display this help message')
+  ..addMultiOption(flagPlatform,
+      allowed: TargetPlatform.values.map((p) => p.name),
+      abbr: 'p',
+      help:
+          'Target platforms to setup (${TargetPlatform.values.map((p) => p.name).join(", ")})');
+
 void main(List<String> arguments) async {
   exitCode = 0; // Presume success
 
-  final parser = ArgParser()
-    ..addFlag(flagBuild,
-        negatable: false,
-        abbr: 'b',
-        help: 'Build libraries instead of downloading')
-    ..addFlag(flagClean,
-        negatable: false, abbr: 'c', help: 'Clean the provided platforms')
-    ..addFlag(flagVerbose,
-        negatable: false, abbr: 'v', help: 'Enable verbose logging')
-    ..addFlag('help',
-        negatable: false, abbr: 'h', help: 'Display this help message')
-    ..addMultiOption(flagPlatform,
-        allowed: TargetPlatform.values.map((p) => p.name),
-        abbr: 'p',
-        help:
-            'Target platforms to setup (${TargetPlatform.values.map((p) => p.name).join(", ")})');
+  final parser = createArgParser();
 
-  ArgResults results = parser.parse(arguments);
+  ArgResults results;
+  try {
+    results = parser.parse(arguments);
+  } on FormatException catch (e) {
+    Print.error(e.message);
+    Print.standard('', showPackage: false);
+    Print.standard(parser.usage, showPackage: false);
+    exit(1);
+  }
 
   // List of package paths that should not run this setup
   const excludedPaths = [
@@ -95,22 +111,192 @@ void main(List<String> arguments) async {
 
   verboseDebugEnabled = results.flag(flagVerbose);
 
-  final riveSetup = RiveSetup(
-    platforms: results
-        .multiOption(flagPlatform)
-        .map((p) => TargetPlatform.values.byName(p))
-        .toList(),
-    buildLibraries: results.flag(flagBuild),
-    cleanEnabled: results.flag(flagClean),
-  );
-
   try {
+    final riveSetup = RiveSetup(
+      packagePath: findPackageLocation(),
+      flutterAppRoot: findFlutterAppRoot(),
+      platforms: results
+          .multiOption(flagPlatform)
+          .map((p) => TargetPlatform.values.byName(p))
+          .toList(),
+      buildLibraries: results.flag(flagBuild),
+      cleanEnabled: results.flag(flagClean),
+    );
     await riveSetup.init();
   } on Exception catch (e, st) {
     Print.error(e.toString());
     Print.error(st.toString());
     exit(1);
   }
+}
+
+TargetPlatform get runningPlatform {
+  if (Platform.isMacOS) {
+    return TargetPlatform.macos;
+  } else if (Platform.isWindows) {
+    return TargetPlatform.windows;
+  } else if (Platform.isLinux) {
+    return TargetPlatform.linux;
+  }
+  throw Exception('$packageName current operating system is not supported');
+}
+
+/// Extract [zipFilePath] into [destinationPath].
+///
+/// Extracts in-process: `powershell Expand-Archive` re-parses its arguments
+/// as a script and splits any path containing a space, and `unzip` is not
+/// installed on every Linux image.
+/// See: https://github.com/rive-app/rive-flutter/issues/647
+///
+/// On failure the files it extracted are removed: Android's Gradle task skips
+/// setup once any library is in place, so a partial extraction would ship.
+Future<void> unzipFile(String zipFilePath, String destinationPath) async {
+  // Recorded before extracting: extraction clears the entries, and archive
+  // releases skip a damaged entry or swallow its write failure without throwing.
+  var expected = <String, int>{};
+  File extracted(String name) =>
+      File(path.join(destinationPath, path.normalize(name)));
+  try {
+    final archive =
+        ZipDecoder().decodeBytes(await File(zipFilePath).readAsBytes());
+    expected = {
+      for (final entry in archive.files)
+        if (entry.isFile && !entry.isSymbolicLink) entry.name: entry.size
+    };
+    await extractArchiveToDisk(archive, destinationPath);
+
+    for (final MapEntry(key: name, value: expectedSize) in expected.entries) {
+      final file = extracted(name);
+      final size = await file.exists() ? await file.length() : null;
+      if (size != expectedSize) {
+        throw Exception('$name did not extract completely '
+            '(expected $expectedSize bytes, found ${size ?? 'nothing'})');
+      }
+    }
+  } catch (e) {
+    for (final name in expected.keys) {
+      try {
+        await extracted(name).delete();
+      } on FileSystemException {
+        // Not written, or held open; the original failure is what matters.
+      }
+    }
+    if (e is Exception) {
+      throw Exception('Failed to unzip the file: $e');
+    }
+    rethrow;
+  }
+}
+
+/// Locate the `rive_native` package from the package config of the app in the
+/// current directory.
+String findPackageLocation() {
+  // Assumed package root
+  var root = Directory.current.uri;
+
+  // Resolved package location running from build scripts
+  if (root.path.endsWith('/macos/Pods/') || root.path.endsWith('/ios/Pods/')) {
+    root = root.resolve('../..');
+  }
+
+  final pubspecFile = File.fromUri(root.resolve('pubspec.yaml'));
+  if (pubspecFile.existsSync()) {
+    // Check if the pubspec.yaml contains a workspace resolution
+    final pubspecContent = pubspecFile.readAsStringSync();
+    if (pubspecContent.contains('resolution: workspace')) {
+      // The dart running this script: `dart` on PATH may be missing or another
+      // SDK's.
+      final workspacePackagesOutput = Process.runSync(
+        Platform.resolvedExecutable,
+        ['pub', 'workspace', 'list'],
+        workingDirectory: root.toFilePath(),
+      ).stdout.toString();
+      final lines = workspacePackagesOutput.split('\n');
+      if (lines.length > 1) {
+        final tokens = lines[1]
+            .split(RegExp(r'\s+'))
+            .where((token) => token.isNotEmpty)
+            .toList();
+        if (tokens.length > 1) {
+          final firstPackagePath = tokens[1];
+          root = root.resolveUri(Uri.directory(firstPackagePath));
+        } else {
+          Print.error('Unable to parse workspace package path.');
+        }
+      } else {
+        Print.error('Workspace yaml file not formated correctly.');
+      }
+      Print.verbose(
+          'Workspace project root detected. Building $packageName with adjusted project root in:');
+    } else {
+      Print.verbose('Building $packageName with assumed project root in:');
+    }
+  } else {
+    Print.error('Pubspec.yaml not found. Please run from the package root.');
+  }
+  Print.verbose('${root.toFilePath()}\n');
+
+  final packageConfigFile =
+      File.fromUri(root.resolve('.dart_tool/package_config.json'));
+
+  if (!packageConfigFile.existsSync()) {
+    throw Exception('Package config file not found.');
+  }
+
+  Map<String, dynamic> packageConfig;
+  try {
+    packageConfig = json.decode(packageConfigFile.readAsStringSync());
+  } on FileSystemException {
+    const errorMessage = '''
+Missing .dart_tool/package_config.json
+Run `flutter pub get` first.
+      ''';
+    throw Exception(errorMessage);
+  } on FormatException {
+    const message = '''
+Invalid .dart_tool/package_config.json
+Run `flutter pub get` first.
+''';
+    throw Exception(message);
+  }
+
+  final pkg = (packageConfig['packages'] ?? []).firstWhere(
+    (e) => e['name'] == packageName,
+    orElse: () => null,
+  );
+  if (pkg == null) {
+    throw Exception('dependency on package:$packageName is required');
+  }
+  final packageRoot = packageConfigFile.uri.resolve(pkg['rootUri'] ?? '');
+  Print.verbose('Using package:$packageName from ${packageRoot.toFilePath()}');
+
+  return packageRoot.toFilePath();
+}
+
+/// Walk up from the current directory to the Flutter app consuming
+/// `rive_native`.
+String findFlutterAppRoot() {
+  // Start from current directory and walk up to find Flutter app root
+  var currentDir = Directory.current;
+
+  while (currentDir.path != currentDir.parent.path) {
+    final pubspecFile = File('${currentDir.path}/pubspec.yaml');
+    if (pubspecFile.existsSync()) {
+      final pubspecContent = pubspecFile.readAsStringSync();
+      // Check if this is a Flutter app (not just a package)
+      if (pubspecContent.contains('flutter:') &&
+          !pubspecContent.contains('resolution: workspace')) {
+        Print.verbose('Found Flutter app root at: ${currentDir.path}');
+        return currentDir.path;
+      }
+    }
+    currentDir = currentDir.parent;
+  }
+
+  // If we can't find a Flutter app root, use current directory
+  Print.verbose(
+      'Using current directory as Flutter app root: ${Directory.current.path}');
+  return Directory.current.path;
 }
 
 class RiveSetup {
@@ -123,34 +309,27 @@ class RiveSetup {
   /// Build the libraries instead of downloading
   final bool buildLibraries;
 
-  late String _packagePath;
-  late String _flutterAppRoot;
+  final String _packagePath;
+  final String _flutterAppRoot;
 
   /// Setup Rive Native in a new environment where the Rive binaries have not
   /// been built or donwloaded. This only needs to be called once. However,
   /// it can be called multiple times to rebuild/redownload.
   ///
-  /// - Provide list of [platforms]  to setup.
+  /// - [packagePath] is the `rive_native` package, [flutterAppRoot] the app
+  ///   consuming it (see [findPackageLocation] and [findFlutterAppRoot]).
+  /// - Provide list of [platforms] to setup, or none for the host platform.
   /// - Set [cleanEnabled] to `true` to clean the provided platform.
   /// - Set [buildLibraries] to `true` to build libraries instead of download.
   RiveSetup({
-    required this.platforms,
+    required String packagePath,
+    required String flutterAppRoot,
+    required List<TargetPlatform> platforms,
     this.cleanEnabled = false,
     this.buildLibraries = false,
-  }) {
-    try {
-      _packagePath = _findPackageLocation();
-      _flutterAppRoot = _findFlutterAppRoot();
-
-      if (platforms.isEmpty) {
-        platforms.add(runningPlatform);
-      }
-    } on Exception catch (e, st) {
-      Print.error(e.toString());
-      Print.error(st.toString());
-      exit(1);
-    }
-  }
+  })  : _packagePath = packagePath,
+        _flutterAppRoot = flutterAppRoot,
+        platforms = platforms.isEmpty ? [runningPlatform] : platforms;
 
   Future<void> init() async {
     if (cleanEnabled) {
@@ -162,23 +341,29 @@ class RiveSetup {
     }
 
     for (final platform in platforms) {
-      if (!cleanEnabled && await _markerFileExists(platform)) {
+      if (!cleanEnabled && await _isSetUp(platform)) {
         Print.standard(
             '$packageName libraries already present for ${platform.name}. Not building/downloading libraries.',
             color: Print.yellow);
         Print.standard('', color: Print.yellow);
         Print.standard('To force a rebuild/download, run with `--clean`',
             color: Print.yellow);
-        return;
+        // `flutter clean` wipes the app's copy of downloaded libraries while
+        // the marker survives, so restore it for `flutter test`.
+        if (await _downloadMarkerFile(platform).exists()) {
+          await _copySharedLibrariesToFlutterApp(platform,
+              onlyIfMissing: true);
+        }
+        continue;
       }
 
       Print.verbose(
           '''Initializing Rive Native for $platform. This may take some time the first time it is run.''');
 
       if (buildLibraries) {
-        await _buildBinaries(platform);
+        await buildBinaries(platform);
       } else {
-        await _downloadBinaries(platform);
+        await downloadBinaries(platform);
       }
 
       // Copy macOS/Windows/Linux libraries to Flutter app's build directory
@@ -202,119 +387,14 @@ class RiveSetup {
       await _developerMarkerFile(platform).delete();
     }
 
-    if (await _destinationDirectory(platform).exists()) {
-      await _destinationDirectory(platform).delete(recursive: true);
+    if (await destinationDirectory(platform).exists()) {
+      await destinationDirectory(platform).delete(recursive: true);
     }
   }
 
-  String _findPackageLocation() {
-    // Assumed package root
-    var root = Directory.current.uri;
-
-    // Resolved package location running from build scripts
-    if (root.path.endsWith('/macos/Pods/') ||
-        root.path.endsWith('/ios/Pods/')) {
-      root = root.resolve('../..');
-    }
-
-    final pubspecFile = File.fromUri(root.resolve('pubspec.yaml'));
-    if (pubspecFile.existsSync()) {
-      // Check if the pubspec.yaml contains a workspace resolution
-      final pubspecContent = pubspecFile.readAsStringSync();
-      if (pubspecContent.contains('resolution: workspace')) {
-        final workspacePackagesOutput = Process.runSync(
-          'dart',
-          ['pub', 'workspace', 'list'],
-          workingDirectory: root.toFilePath(),
-        ).stdout.toString();
-        final lines = workspacePackagesOutput.split('\n');
-        if (lines.length > 1) {
-          final tokens = lines[1]
-              .split(RegExp(r'\s+'))
-              .where((token) => token.isNotEmpty)
-              .toList();
-          if (tokens.length > 1) {
-            final firstPackagePath = tokens[1];
-            root = root.resolveUri(Uri.directory(firstPackagePath));
-          } else {
-            Print.error('Unable to parse workspace package path.');
-          }
-        } else {
-          Print.error('Workspace yaml file not formated correctly.');
-        }
-        Print.verbose(
-            'Workspace project root detected. Building $packageName with adjusted project root in:');
-      } else {
-        Print.verbose('Building $packageName with assumed project root in:');
-      }
-    } else {
-      Print.error('Pubspec.yaml not found. Please run from the package root.');
-    }
-    Print.verbose('${root.toFilePath()}\n');
-
-    final packageConfigFile =
-        File.fromUri(root.resolve('.dart_tool/package_config.json'));
-
-    if (!packageConfigFile.existsSync()) {
-      throw Exception('Package config file not found.');
-    }
-
-    Map<String, dynamic> packageConfig;
-    try {
-      packageConfig = json.decode(packageConfigFile.readAsStringSync());
-    } on FileSystemException {
-      const errorMessage = '''
-Missing .dart_tool/package_config.json
-Run `flutter pub get` first.
-      ''';
-      throw Exception(errorMessage);
-    } on FormatException {
-      const message = '''
-Invalid .dart_tool/package_config.json
-Run `flutter pub get` first.
-''';
-      throw Exception(message);
-    }
-
-    final pkg = (packageConfig['packages'] ?? []).firstWhere(
-      (e) => e['name'] == packageName,
-      orElse: () => null,
-    );
-    if (pkg == null) {
-      throw Exception('dependency on package:$packageName is required');
-    }
-    final packageRoot = packageConfigFile.uri.resolve(pkg['rootUri'] ?? '');
-    Print.verbose(
-        'Using package:$packageName from ${packageRoot.toFilePath()}');
-
-    return packageRoot.toFilePath();
-  }
-
-  String _findFlutterAppRoot() {
-    // Start from current directory and walk up to find Flutter app root
-    var currentDir = Directory.current;
-
-    while (currentDir.path != currentDir.parent.path) {
-      final pubspecFile = File('${currentDir.path}/pubspec.yaml');
-      if (pubspecFile.existsSync()) {
-        final pubspecContent = pubspecFile.readAsStringSync();
-        // Check if this is a Flutter app (not just a package)
-        if (pubspecContent.contains('flutter:') &&
-            !pubspecContent.contains('resolution: workspace')) {
-          Print.verbose('Found Flutter app root at: ${currentDir.path}');
-          return currentDir.path;
-        }
-      }
-      currentDir = currentDir.parent;
-    }
-
-    // If we can't find a Flutter app root, use current directory
-    Print.verbose(
-        'Using current directory as Flutter app root: ${Directory.current.path}');
-    return Directory.current.path;
-  }
-
-  Future<void> _buildBinaries(TargetPlatform platform) async {
+  /// Overridden in tests to record which platforms the loop reaches.
+  @visibleForTesting
+  Future<void> buildBinaries(TargetPlatform platform) async {
     Print.standard('Building $packageName ${platform.name}');
     _renameShaderMakefile();
 
@@ -383,9 +463,8 @@ Run `flutter pub get` first.
         if (!Platform.isWindows) {
           throw Exception('You can only build for Windows on Windows');
         }
-      // Can build android and web on any OS
+      // Can build android on any OS
       case TargetPlatform.android:
-      case TargetPlatform.web:
     }
   }
 
@@ -415,8 +494,6 @@ Run `flutter pub get` first.
         buildCommands.add('$setup && ./build.sh shared $flags');
       case TargetPlatform.android:
         buildCommands.add('$setup && ./build.sh release android $flags');
-      case TargetPlatform.web:
-        buildCommands.add('$setup && ./build.sh wasm $flags');
     }
 
     Print.verbose('Running build commands for ...');
@@ -451,7 +528,9 @@ Run `flutter pub get` first.
     }
   }
 
-  Future<void> _downloadBinaries(TargetPlatform platform) async {
+  /// Overridden in tests to record which platforms the loop reaches.
+  @visibleForTesting
+  Future<void> downloadBinaries(TargetPlatform platform) async {
     final versionFile = File('$_packagePath/version.txt');
     if (!versionFile.existsSync()) {
       throw Exception('$packageName version file not found.');
@@ -479,7 +558,7 @@ Run `flutter pub get` first.
           'Hash for platform ${platform.name} not found in hash.txt.');
     }
 
-    Directory destinationDir = _destinationDirectory(platform);
+    Directory destinationDir = destinationDirectory(platform);
 
     // Use a unique temp directory per run so concurrent CI jobs (or multiple
     // setup invocations) do not overwrite or delete each other's zip file.
@@ -498,9 +577,9 @@ Run `flutter pub get` first.
       }
 
       await destinationDir.create(recursive: true);
-      await _unzipFile(zipFile.path, destinationDir.path);
+      await unzipFile(zipFile.path, destinationDir.path);
 
-      _markComplete(platform);
+      await _markComplete(platform);
     } finally {
       await tempDir.delete(recursive: true);
     }
@@ -558,44 +637,6 @@ Run `flutter pub get` first.
     }
   }
 
-  Future<void> _unzipFile(String zipFilePath, String destinationPath) async {
-    if (Platform.isMacOS || Platform.isLinux) {
-      final result = await Process.run(
-          'unzip', ['-o', zipFilePath, '-d', destinationPath]);
-      if (result.exitCode != 0) {
-        throw Exception('Failed to unzip the file: ${result.stderr}');
-      }
-    } else if (Platform.isWindows) {
-      final result = await Process.run('powershell', [
-        'Expand-Archive',
-        '-Path',
-        zipFilePath,
-        '-DestinationPath',
-        destinationPath,
-        '-Force'
-      ]);
-      if (result.exitCode != 0) {
-        throw Exception('Failed to unzip the file: ${result.stderr}');
-      }
-    } else {
-      throw UnsupportedError('Unzipping not supported on this platform');
-    }
-  }
-
-  TargetPlatform get runningPlatform {
-    TargetPlatform platform;
-    if (Platform.isMacOS) {
-      platform = TargetPlatform.macos;
-    } else if (Platform.isWindows) {
-      platform = TargetPlatform.windows;
-    } else if (Platform.isLinux) {
-      platform = TargetPlatform.linux;
-    } else {
-      throw Exception('$packageName current operating system is not supported');
-    }
-    return platform;
-  }
-
   File _developerMarkerFile(TargetPlatform platform) {
     final name = platform.name;
     return File('$_packagePath/$name/rive_marker_${name}_development');
@@ -606,71 +647,87 @@ Run `flutter pub get` first.
     return File('$_packagePath/$name/rive_marker_${name}_setup_complete');
   }
 
-  Future<bool> _markerFileExists(TargetPlatform platform) async =>
-      await _developerMarkerFile(platform).exists() ||
-      await _downloadMarkerFile(platform).exists();
+  /// Whether [platform] needs nothing fetched: a development build, or a
+  /// completed setup whose libraries are still in the package. A marker left
+  /// without libraries is deleted, so an interrupted re-download is retried.
+  Future<bool> _isSetUp(TargetPlatform platform) async {
+    if (await _developerMarkerFile(platform).exists()) {
+      return true;
+    }
+    final marker = _downloadMarkerFile(platform);
+    if (!await marker.exists()) {
+      return false;
+    }
+    final libraries = destinationDirectory(platform);
+    if (await libraries.exists() &&
+        await libraries.list(recursive: true).any((e) => e is File)) {
+      return true;
+    }
+    Print.standard(
+        '$packageName setup marker found for ${platform.name}, but no '
+        'libraries in ${libraries.path}. Setting up again.',
+        color: Print.yellow);
+    try {
+      await marker.delete();
+    } on PathNotFoundException {
+      // Another setup run on this package removed it first.
+    }
+    return false;
+  }
 
-  Directory _destinationDirectory(TargetPlatform platform) {
+  /// Where the libraries for [platform] live inside the package.
+  ///
+  /// Exhaustive over [TargetPlatform] so adding a platform is a compile error
+  /// rather than a throw partway through a setup run.
+  @visibleForTesting
+  Directory destinationDirectory(TargetPlatform platform) {
     String packagePath =
         _packagePath.endsWith('/') || _packagePath.endsWith('\\')
             ? _packagePath.substring(0, _packagePath.length - 1)
             : _packagePath;
 
-    Directory destinationDir;
-
-    switch (platform) {
-      case TargetPlatform.macos:
-        destinationDir = Directory('$packagePath/native/build/macosx/bin/');
-        break;
-      case TargetPlatform.windows:
-        destinationDir = Directory('$packagePath/windows/bin/');
-        break;
-      case TargetPlatform.linux:
-        destinationDir = Directory('$packagePath/linux/bin/');
-        break;
-      case TargetPlatform.ios:
-        destinationDir = Directory('$packagePath/native/build/iphoneos/bin/');
-        break;
-      case TargetPlatform.android:
-        destinationDir = Directory('$packagePath/android/src/main/jniLibs/');
-      default:
-        throw Exception('$platform not yet supported');
-    }
-
-    return destinationDir;
+    return Directory(switch (platform) {
+      TargetPlatform.macos => '$packagePath/native/build/macosx/bin/',
+      TargetPlatform.windows => '$packagePath/windows/bin/',
+      TargetPlatform.linux => '$packagePath/linux/bin/',
+      TargetPlatform.ios => '$packagePath/native/build/iphoneos/bin/',
+      TargetPlatform.android => '$packagePath/android/src/main/jniLibs/',
+    });
   }
 
-  Future<void> _copySharedLibrariesToFlutterApp(TargetPlatform platform) async {
-    final sourceDir = _destinationDirectory(platform);
-    if (!await sourceDir.exists()) {
-      Print.error('Source directory does not exist: ${sourceDir.path}');
+  /// Copy the libraries for [platform] into the Flutter app's build directory,
+  /// where `flutter test` loads them from.
+  ///
+  /// Set [onlyIfMissing] to leave an existing copy alone - the libraries are
+  /// large, and re-copying them briefly leaves the app with none.
+  Future<void> _copySharedLibrariesToFlutterApp(
+    TargetPlatform platform, {
+    bool onlyIfMissing = false,
+  }) async {
+    // iOS and Android are not used for running Flutter tests, so their
+    // libraries are never copied out of the package.
+    final targetName = switch (platform) {
+      TargetPlatform.macos => 'macosx',
+      TargetPlatform.windows => 'windows',
+      TargetPlatform.linux => 'linux',
+      TargetPlatform.ios || TargetPlatform.android => null,
+    };
+    if (targetName == null) {
       return;
     }
 
-    final sharedLibDir =
-        Directory('$_flutterAppRoot/build/rive_native/native/build');
-    if (!await sharedLibDir.exists()) {
-      Print.verbose('Creating build directory: ${sharedLibDir.path}');
-      await sharedLibDir.create(recursive: true);
+    final targetDir = Directory(
+        '$_flutterAppRoot/build/rive_native/native/build/$targetName/bin/');
+    if (onlyIfMissing && await targetDir.exists()) {
+      Print.verbose('Libraries already in the app build directory: '
+          '${targetDir.path}');
+      return;
     }
 
-    Directory targetDir;
-    switch (platform) {
-      case TargetPlatform.macos:
-        targetDir = Directory('${sharedLibDir.path}/macosx/bin/');
-        break;
-      case TargetPlatform.windows:
-        targetDir = Directory('${sharedLibDir.path}/windows/bin/');
-        break;
-      case TargetPlatform.linux:
-        targetDir = Directory('${sharedLibDir.path}/linux/bin/');
-        break;
-      case TargetPlatform.ios:
-      case TargetPlatform.android:
-      case TargetPlatform.web:
-        // These platforms don't need native libraries copied as they are
-        // not used for running Flutter tests.
-        return;
+    final sourceDir = destinationDirectory(platform);
+    if (!await sourceDir.exists()) {
+      Print.error('Source directory does not exist: ${sourceDir.path}');
+      return;
     }
 
     if (await targetDir.exists()) {

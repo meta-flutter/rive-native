@@ -8,6 +8,11 @@ newoption({
     description = 'compile with support for vulkan',
 })
 
+newoption({
+    trigger = 'with_android_vulkan_atomics',
+    description = 'compile in support and embed SPIR-V for atomic shaders on android',
+})
+
 -- Internal capability flag opted into by platform packages.
 newoption({
     trigger = '_console_only_ore_vk',
@@ -26,6 +31,11 @@ if _OPTIONS['with_vulkan'] then
         'VMA_STATIC_VULKAN_FUNCTIONS=0',
         'VMA_DYNAMIC_VULKAN_FUNCTIONS=1',
     })
+    -- The atomic SPIR-V is large, and android doesn't use atomic mode by
+    -- default. Make it opt-in only.
+    if rive_target_os ~= 'android' or _OPTIONS['with_android_vulkan_atomics'] then
+        defines({ 'WITH_VULKAN_ATOMICS' })
+    end
 end
 
 if rive_target_os == 'windows' and _OPTIONS['for_unreal'] == nil then
@@ -129,6 +139,12 @@ do
     defines({ 'ORE_BACKEND_VK', 'RIVE_ORE' })
 end
 
+-- Consoles: vulkan-only ORE backend, same shape as the desktop Vulkan lane.
+filter({ 'system:nx64 or ounce64', 'options:with_rive_canvas', 'options:with_vulkan', 'options:not for_unreal' })
+do
+    defines({ 'ORE_BACKEND_VK', 'RIVE_ORE' })
+end
+
 
 newoption({
     trigger = 'with_objc_exceptions',
@@ -178,6 +194,15 @@ filter({ 'options:with-webgpu' })
 do
     defines({ 'RIVE_WEBGPU=' .. _OPTIONS['webgpu-version'] })
 end
+
+newoption({
+    trigger = 'emdawnwebgpu_port',
+    description = 'path to a local emdawnwebgpu.port.py, used instead of the remote port',
+})
+-- The bare name makes emcc download Dawn's release package on first use.
+RIVE_EMDAWNWEBGPU_PORT = _OPTIONS['emdawnwebgpu_port']
+        and path.getabsolute(_OPTIONS['emdawnwebgpu_port'])
+    or 'emdawnwebgpu'
 
 filter({})
 
@@ -334,7 +359,8 @@ do
     fatalwarnings({ 'All' })
 
     files({ 'src/*.cpp', 'src/*.hpp', 'src/*.h', 'src/shaders/*.glsl',
-            'src/shaders/*.frag', 'src/shaders/*.vert', 'include/**.hpp', 'include/**.h',
+            'src/shaders/*.frag', 'src/shaders/*.vert', 'src/shaders/*.comp',
+            'include/**.hpp', 'include/**.h',
             'src/ore/ore_binding_map.cpp',
             'src/ore/ore_bind_group_layout.cpp' })
 
@@ -534,6 +560,12 @@ do
         files({ 'src/ore/vulkan/*.cpp' })
     end
 
+    -- Consoles: vulkan-only ORE, same backend files as the desktop lane.
+    filter({ 'system:nx64 or ounce64', 'options:with_rive_canvas', 'options:with_vulkan', 'options:not for_unreal' })
+    do
+        files({ 'src/ore/vulkan/*.cpp' })
+    end
+
     filter({ 'system:emscripten', 'options:with_rive_canvas', 'options:not with_wagyu', 'options:not no_gl', 'options:not for_unreal' })
     do
         files({ 'src/ore/gl/*.cpp' })
@@ -626,7 +658,7 @@ do
         -- webgpu.h API) so it runs in a real browser.
         -- webgpu-version=1 keeps the legacy -sUSE_WEBGPU library, so it needs
         -- no port here; its JS library is linked by the final executables.
-        buildoptions({ '--use-port=emdawnwebgpu' })
+        buildoptions({ '--use-port=' .. RIVE_EMDAWNWEBGPU_PORT })
     end
 
     filter({})

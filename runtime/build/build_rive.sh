@@ -26,7 +26,7 @@
 # Specify build targets after "--":
 #
 #   build_rive.sh -- gms goldens
-#   build_rive.sh ninja release -- imagediff
+#   build_rive.sh ninja release -- goldens
 #
 # Build for android:
 #
@@ -266,7 +266,15 @@ if [ ! -f "$PREMAKE_INSTALL_DIR/premake5" ] && [ ! -f "$PREMAKE_INSTALL_DIR/prem
         mkdir -p "$PREMAKE_INSTALL_DIR"
         curl -fL -o "$PREMAKE_ZIP" \
             "https://github.com/premake/premake-core/releases/download/${RIVE_PREMAKE_TAG}/${PREMAKE_ZIP}"
-        unzip -o "$PREMAKE_ZIP" -d "$PREMAKE_INSTALL_DIR"
+        # Some Windows runner images have no unzip. Windows' own bsdtar reads
+        # zips; Git Bash's GNU tar does not, so call System32's by path.
+        if command -v unzip > /dev/null 2>&1; then
+            unzip -o "$PREMAKE_ZIP" -d "$PREMAKE_INSTALL_DIR"
+        elif [ -x /c/Windows/System32/tar.exe ]; then
+            /c/Windows/System32/tar.exe -xf "$(cygpath -w "$PREMAKE_ZIP")" -C "$(cygpath -w "$PREMAKE_INSTALL_DIR")"
+        else
+            powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(cygpath -w "$PREMAKE_ZIP")' -DestinationPath '$(cygpath -w "$PREMAKE_INSTALL_DIR")'"
+        fi
         rm "$PREMAKE_ZIP"
     else
         echo Building Premake...
@@ -348,7 +356,7 @@ fi
 
 # Setup emscripten.
 if [[ $RIVE_ARCH = "wasm" ]] || [[ $RIVE_ARCH = "js" ]]; then
-    RIVE_EMSDK_VERSION="${RIVE_EMSDK_VERSION:-3.1.61}"
+    RIVE_EMSDK_VERSION="${RIVE_EMSDK_VERSION:-4.0.23}"
     # An RIVE_EMSDK_VERSION value of "none" means to just use whatever
     # environment is already set up.
     if [[ "$RIVE_EMSDK_VERSION" != "none" ]]; then

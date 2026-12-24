@@ -12,48 +12,70 @@ namespace rive
 {
 enum class TrimPathMode : uint8_t
 {
-    sequential = 1,
-    synchronized = 2
+  sequential = 1,
+  synchronized = 2
 
 };
 
 class TrimEffectPath : public EffectPath
 {
 public:
-    void invalidateEffect() override;
-    std::vector<rcp<ContourMeasure>>& contours() { return m_contours; }
-    ShapePaintPath* path() override { return &m_path; }
+  // The source changed, so the measured contours go with the result.
+  void invalidateEffect() override;
+  // Only the trim window changed: the result is stale, but the contours
+  // still measure the same source.
+  void invalidateTrim();
+  std::vector<rcp<ContourMeasure>>& contours() { return m_contours; }
+  ShapePaintPath* path() override { return &m_path; }
 
 private:
-    ShapePaintPath m_path;
-    std::vector<rcp<ContourMeasure>> m_contours;
+  ShapePaintPath m_path;
+  std::vector<rcp<ContourMeasure>> m_contours;
 };
 
 class TrimPath : public TrimPathBase, public StrokeEffect
 {
 public:
-    StatusCode onAddedClean(CoreContext* context) override;
+  StatusCode onAddedClean(CoreContext* context) override;
 
-    void updateEffect(PathProvider* pathProvider,
-                      const ShapePaintPath* source,
-                      const ShapePaint* shapePaint) override;
-    EffectsContainer* parentPaint() override;
+  void updateEffect(
+      PathProvider* pathProvider,
+      const ShapePaintPath* source,
+      const ShapePaint* shapePaint) override;
+  EffectsContainer* parentPaint() override;
 
-    void startChanged() override;
-    void endChanged() override;
-    void offsetChanged() override;
-    void modeValueChanged() override;
+  void startChanged() override;
+  void endChanged() override;
+  void offsetChanged() override;
+  void modeValueChanged() override;
 
-    TrimPathMode mode() const { return (TrimPathMode)modeValue(); }
+  TrimPathMode mode() const { return (TrimPathMode)modeValue(); }
 
-    StatusCode onAddedDirty(CoreContext* context) override;
+  StatusCode onAddedDirty(CoreContext* context) override;
 
 protected:
-    void trimPath(ShapePaintPath* destination,
-                  std::vector<rcp<ContourMeasure>>& contours,
-                  const RawPath* source,
-                  ShapePaintType shapePaintType);
-    virtual EffectPath* createEffectPath() override;
+  void trimPath(
+      ShapePaintPath* destination,
+      std::vector<rcp<ContourMeasure>>& contours,
+      const RawPath* source,
+      ShapePaintType shapePaintType);
+  virtual EffectPath* createEffectPath() override;
+
+private:
+  // Start, end, offset and mode only choose which parts of the measured
+  // contours to keep, so they keep the contours and invalidate the rest.
+  void invalidateTrim();
+
+  // Scratch for sequential trims, kept so an animated trim doesn't
+  // allocate every frame.
+  std::vector<int> m_segmentContours;
+  std::vector<float> m_segmentLengths;
+
+#ifdef TESTING
+public:
+  // How many times the source was measured into contours.
+  int measureCount = 0;
+#endif
 };
 } // namespace rive
 

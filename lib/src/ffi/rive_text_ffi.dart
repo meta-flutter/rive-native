@@ -1,8 +1,10 @@
 import 'dart:collection';
 import 'dart:ffi';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsBindingObserver;
 import 'package:rive_native/math.dart';
 import 'package:rive_native/rive_text.dart';
 import 'package:rive_native/src/ffi/dynamic_library_helper.dart';
@@ -31,6 +33,24 @@ final class FontAxisStruct extends Struct implements FontAxis {
 
   @override
   FontAxisCoord valueAt(double value) => FontAxisCoord(tag, value);
+}
+
+final class GlyphInkExtentsStruct extends Struct {
+  @Float()
+  external double top;
+  @Float()
+  external double bottom;
+}
+
+final class FontDecorationMetricsStruct extends Struct {
+  @Float()
+  external double underlinePosition;
+  @Float()
+  external double underlineThickness;
+  @Float()
+  external double strikeoutPosition;
+  @Float()
+  external double strikeoutThickness;
 }
 
 final class PathPoint extends Struct {
@@ -160,6 +180,8 @@ final class TextRunNative extends Struct {
   external int styleId;
   @Uint8()
   external int dir;
+  @Uint8()
+  external int language;
 }
 
 final class FontAxisCoordNative extends Struct {
@@ -211,6 +233,10 @@ final class GlyphRunNative extends Struct implements GlyphRun {
   @override
   @Uint8()
   external int level;
+
+  @override
+  @Uint8()
+  external int language;
 
   external SimpleUint32Array joiners;
 
@@ -403,10 +429,10 @@ class TextShapeResultFFI extends TextShapeResult {
   }
 
   @override
-  BreakLinesResult breakLines(
-      double width, TextAlign alignment, TextWrap wrap) {
-    return LineDoubleList(
-        breakLinesNative(nativeResult, width, alignment.index, wrap.index));
+  BreakLinesResult breakLines(double width, TextAlign alignment, TextWrap wrap,
+      [TextWordBreak wordBreak = TextWordBreak.breakWord]) {
+    return LineDoubleList(breakLinesNative(
+        nativeResult, width, alignment.index, wrap.index, wordBreak.index));
   }
 
   @override
@@ -463,14 +489,15 @@ final void Function(Pointer<SimpleParagraphArray> font) deleteShapeResult =
             'deleteShapeResult')
         .asFunction();
 
-final Pointer<SimpleLineDoubleList> Function(
-        Pointer<SimpleParagraphArray>, double width, int align, int wrap)
-    breakLinesNative = _nativeLib
+final Pointer<SimpleLineDoubleList> Function(Pointer<SimpleParagraphArray>,
+        double width, int align, int wrap, int wordBreak) breakLinesNative =
+    _nativeLib
         .lookup<
             NativeFunction<
                 Pointer<SimpleLineDoubleList> Function(
                     Pointer<SimpleParagraphArray>,
                     Float,
+                    Uint8,
                     Uint8,
                     Uint8)>>('breakLines')
         .asFunction();
@@ -485,6 +512,25 @@ final Pointer<Void> Function(Pointer<Uint8> bytes, int count) makeFont =
         .lookup<NativeFunction<Pointer<Void> Function(Pointer<Uint8>, Uint64)>>(
             'makeFont')
         .asFunction();
+
+/// Looked up lazily and guarded: a native library predating this export must
+/// leave [decodeFontFile] returning null so callers fall back to decodeFont,
+/// rather than throwing on a missing symbol.
+Pointer<Void> Function(Pointer<Utf8> path)? _makeFontFromFile;
+bool _checkedMakeFontFromFile = false;
+
+Pointer<Void> Function(Pointer<Utf8> path)? get makeFontFromFile {
+  if (!_checkedMakeFontFromFile) {
+    _checkedMakeFontFromFile = true;
+    if (_nativeLib.providesSymbol('makeFontFromFile')) {
+      _makeFontFromFile = _nativeLib
+          .lookup<NativeFunction<Pointer<Void> Function(Pointer<Utf8>)>>(
+              'makeFontFromFile')
+          .asFunction();
+    }
+  }
+  return _makeFontFromFile;
+}
 
 final void Function(Pointer<Void> font) deleteFont = _nativeLib
     .lookup<NativeFunction<Void Function(Pointer<Void>)>>('deleteFont')
@@ -581,6 +627,22 @@ final double Function(Pointer<Void> font) fontXHeight = _nativeLib
     .lookup<NativeFunction<Float Function(Pointer<Void>)>>('fontXHeight')
     .asFunction();
 
+final GlyphInkExtentsStruct Function(Pointer<Void> font, int glyphId)
+    fontGlyphInkExtents = _nativeLib
+        .lookup<
+            NativeFunction<
+                GlyphInkExtentsStruct Function(
+                    Pointer<Void>, Uint16)>>('fontGlyphInkExtents')
+        .asFunction();
+
+final FontDecorationMetricsStruct Function(Pointer<Void> font)
+    fontDecorationMetrics = _nativeLib
+        .lookup<
+            NativeFunction<
+                FontDecorationMetricsStruct Function(
+                    Pointer<Void>)>>('fontDecorationMetrics')
+        .asFunction();
+
 final double Function(Pointer<Void> string) _convertStringToNumber = _nativeLib
     .lookup<NativeFunction<Float Function(Pointer<Void>)>>(
         'convertStringToNumber')
@@ -588,6 +650,22 @@ final double Function(Pointer<Void> string) _convertStringToNumber = _nativeLib
 
 final double Function(int value) _convertIntToNumber = _nativeLib
     .lookup<NativeFunction<Float Function(Uint64)>>('convertIntToNumber')
+    .asFunction();
+
+typedef _FormatTemplateNumberNative = Pointer<Utf8> Function(
+    Float value, Pointer<Utf8> spec);
+typedef _FormatTemplateNumber = Pointer<Utf8> Function(
+    double value, Pointer<Utf8> spec);
+
+// Looked up lazily so an older native library without it still loads.
+final _FormatTemplateNumber? _formatTemplateNumber =
+    _nativeLib.providesSymbol('formatTemplateNumber')
+        ? _nativeLib.lookupFunction<_FormatTemplateNumberNative,
+            _FormatTemplateNumber>('formatTemplateNumber')
+        : null;
+
+final void Function(Pointer<Utf8> string) _freeString = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Utf8>)>>('freeString')
     .asFunction();
 
 class RawPathCommandWasm extends RawPathCommand {
@@ -813,6 +891,21 @@ class FontFFI extends Font {
   @override
   double get xHeight => _xHeight ??= fontXHeight(fontPtr);
 
+  TextDecorationMetrics? _decorationMetrics;
+  @override
+  TextDecorationMetrics get decorationMetrics =>
+      _decorationMetrics ??= _readDecorationMetrics();
+
+  TextDecorationMetrics _readDecorationMetrics() {
+    final metrics = fontDecorationMetrics(fontPtr);
+    return (
+      underlinePosition: metrics.underlinePosition,
+      underlineThickness: metrics.underlineThickness,
+      strikeoutPosition: metrics.strikeoutPosition,
+      strikeoutThickness: metrics.strikeoutThickness,
+    );
+  }
+
   static int count = 0;
   FontFFI(this.fontPtr) {
     _lookup[fontPtr.address] = this;
@@ -871,6 +964,14 @@ class FontFFI extends Font {
   RawPath extractGlyphPath(int glyphId) {
     var glyphPath = makeGlyphPath(fontPtr, glyphId);
     return RawPathFFI._(glyphPath);
+  }
+
+  @override
+  GlyphInkExtents? extractGlyphInkExtents(int glyphId) {
+    final extents = fontGlyphInkExtents(fontPtr, glyphId);
+    return extents.top < extents.bottom
+        ? (top: extents.top, bottom: extents.bottom)
+        : null;
   }
 
   @override
@@ -1052,7 +1153,8 @@ class FontFFI extends Font {
         ..script = 0
         ..unicharCount = run.unicharCount
         ..styleId = run.styleId
-        ..dir = 0;
+        ..dir = 0
+        ..language = run.language;
     }
 
     // Allocate and copy to text buffer.
@@ -1095,9 +1197,7 @@ class StrongFontFFI extends FontFFI {
 Font? decodeFont(Uint8List bytes) {
   // Copy them to the native heap.
   var pointer = calloc.allocate<Uint8>(bytes.length);
-  for (int i = 0; i < bytes.length; i++) {
-    pointer[i] = bytes[i];
-  }
+  pointer.asTypedList(bytes.length).setAll(0, bytes);
 
   // Pass the pointer in to a native method.
   var result = makeFont(pointer, bytes.length);
@@ -1109,9 +1209,119 @@ Font? decodeFont(Uint8List bytes) {
   return StrongFontFFI(result);
 }
 
-Future<bool> initFont() async {
-  init();
-  return true;
+/// Maps the font at [path] rather than reading it into memory. Null when the
+/// platform has no file mapping, so callers fall back to [decodeFont].
+Font? decodeFontFile(String path) {
+  // Bail before allocating: an older native library has no such export.
+  final make = makeFontFromFile;
+  if (make == null) {
+    return null;
+  }
+
+  final nativePath = path.toNativeUtf8();
+  final result = make(nativePath);
+  calloc.free(nativePath);
+  if (result == nullptr) {
+    return null;
+  }
+
+  return StrongFontFFI(result);
+}
+
+// Synchronous so a failed symbol lookup reaches RiveNative.init's catch.
+void initFont() => init();
+
+typedef _InternLanguageNative = Uint8 Function(Pointer<Utf8> tag);
+typedef _InternLanguage = int Function(Pointer<Utf8> tag);
+typedef _SetSystemLanguagesNative = Void Function(
+    Pointer<Pointer<Utf8>> tags, Uint64 count);
+typedef _SetSystemLanguages = void Function(
+    Pointer<Pointer<Utf8>> tags, int count);
+typedef _SetFallbackFontLanguagesNative = Void Function(
+    Pointer<Uint8> languages, Uint64 count);
+typedef _SetFallbackFontLanguages = void Function(
+    Pointer<Uint8> languages, int count);
+
+// Looked up lazily so an older native library without them still loads; text
+// then shapes as it did before languages.
+final _InternLanguage? _internLanguage =
+    _nativeLib.providesSymbol('internLanguage')
+        ? _nativeLib.lookupFunction<_InternLanguageNative, _InternLanguage>(
+            'internLanguage')
+        : null;
+final _SetSystemLanguages? _setSystemLanguages =
+    _nativeLib.providesSymbol('setSystemLanguages')
+        ? _nativeLib.lookupFunction<_SetSystemLanguagesNative,
+            _SetSystemLanguages>('setSystemLanguages')
+        : null;
+final _SetFallbackFontLanguages? _setFallbackFontLanguages =
+    _nativeLib.providesSymbol('setFallbackFontLanguages')
+        ? _nativeLib.lookupFunction<_SetFallbackFontLanguagesNative,
+            _SetFallbackFontLanguages>('setFallbackFontLanguages')
+        : null;
+
+int internTextLanguage(String tag) {
+  final intern = _internLanguage;
+  if (intern == null) {
+    return 0;
+  }
+  final nativeTag = tag.toNativeUtf8();
+  final slot = intern(nativeTag);
+  malloc.free(nativeTag);
+  return slot;
+}
+
+void setSystemTextLanguages(List<String> languages) {
+  final setLanguages = _setSystemLanguages;
+  if (setLanguages == null) {
+    return;
+  }
+  final tags = calloc.allocate<Pointer<Utf8>>(
+      languages.length * sizeOf<Pointer<Utf8>>());
+  for (int i = 0; i < languages.length; i++) {
+    tags[i] = languages[i].toNativeUtf8();
+  }
+  setLanguages(tags, languages.length);
+  for (int i = 0; i < languages.length; i++) {
+    malloc.free(tags[i]);
+  }
+  calloc.free(tags);
+}
+
+/// Calls [apply] with the platform's preferred locales, now and whenever they
+/// change, until the returned function is called. Uses the binding, which
+/// makeRiveNative makes on FFI.
+void Function() followPlatformLanguages(
+    void Function(List<String> languages) apply) {
+  final observer = _PlatformLocalesObserver(apply);
+  WidgetsBinding.instance.addObserver(observer);
+  observer.didChangeLocales(null);
+  return () => WidgetsBinding.instance.removeObserver(observer);
+}
+
+class _PlatformLocalesObserver with WidgetsBindingObserver {
+  _PlatformLocalesObserver(this.apply);
+  final void Function(List<String> languages) apply;
+
+  @override
+  void didChangeLocales(List<ui.Locale>? locales) => apply([
+        for (final locale in WidgetsBinding.instance.platformDispatcher.locales)
+          // Flutter reports a locale it can't tell as und.
+          if (locale.languageCode != 'und') locale.toLanguageTag(),
+      ]);
+}
+
+void setFallbackFontLanguages(List<int> languages) {
+  final setLanguages = _setFallbackFontLanguages;
+  if (setLanguages == null) {
+    return;
+  }
+  final memory = calloc.allocate<Uint8>(languages.length);
+  for (int i = 0; i < languages.length; i++) {
+    memory[i] = languages[i];
+  }
+  setLanguages(memory, languages.length);
+  calloc.free(memory);
 }
 
 void setFallbackFonts(List<Font> fonts) {
@@ -1142,6 +1352,23 @@ class TextHelperFFI extends TextHelper {
   double convertIntToNumber(int value) {
     var num = _convertIntToNumber(value);
     return num;
+  }
+
+  @override
+  String? formatTemplateNumber(double value, String spec) {
+    final format = _formatTemplateNumber;
+    if (format == null) {
+      return null;
+    }
+    final nativeSpec = spec.toNativeUtf8();
+    final result = format(value, nativeSpec);
+    malloc.free(nativeSpec);
+    if (result == nullptr) {
+      return null;
+    }
+    final text = result.toDartString();
+    _freeString(result);
+    return text;
   }
 }
 

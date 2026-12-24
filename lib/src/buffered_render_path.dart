@@ -44,7 +44,7 @@ abstract class BufferedRenderPath extends RenderPath {
     if (verbs.isEmpty) {
       return;
     }
-    final view = scratchBufferByteData;
+    var view = scratchBufferByteData;
 
     int offset = 0;
     int pointIndex = 0;
@@ -54,6 +54,8 @@ abstract class BufferedRenderPath extends RenderPath {
       int requiredSize = pointCount * 8 + 1;
       if (requiredSize + offset >= view.lengthInBytes) {
         appendCommands(commandCount);
+        // The flush can grow wasm memory, which detaches the old view.
+        view = scratchBufferByteData;
         offset = 0;
         commandCount = 0;
       }

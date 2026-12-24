@@ -134,6 +134,11 @@ newoption({
 })
 
 newoption({
+    trigger = 'with-tsan',
+    description = 'enable ThreadSanitizer',
+})
+
+newoption({
     trigger = 'with_ubsan',
     description = 'enable UndefinedBehaviorSanitizer',
 })
@@ -144,6 +149,99 @@ if _OPTIONS['with_optick'] then
     RIVE_OPTICK_URL = 'bombomby/optick'
     RIVE_OPTICK_VERSION = '1.4.0.0'
 end
+
+newoption({
+    trigger = 'with_rive_path_query',
+    description = 'Deferred render paths retain a queryable RawPath twin on '
+        .. 'request, for hosts that hit test and measure recorded paths.',
+})
+if _OPTIONS['with_rive_path_query'] then
+    defines({ 'WITH_RIVE_PATH_QUERY' })
+end
+
+-- These defines change class layouts, so a project generated without the
+-- runtime's premake5.lua, like our Apple renderer, still has to get them.
+newoption({
+    trigger = 'with_rive_scripting',
+    description = 'Enables scripting for the runtime.',
+})
+newoption({
+    trigger = 'scripting_vm',
+    value = 'VM',
+    description = 'Scripting execution backend.',
+    allowed = {
+        { 'luau', 'Native Luau VM (default)' },
+        { 'wasm', 'WAMR executing wasm script modules, no Luau in the build' },
+        { 'both', 'Both backends, for differential tools' },
+    },
+    default = 'luau',
+})
+newoption({
+    trigger = 'with_rive_text',
+    description = 'Compiles in text features.',
+})
+newoption({
+    trigger = 'with_rive_audio',
+    value = 'disabled',
+    description = 'The audio mode to use.',
+    allowed = { { 'disabled' }, { 'system' }, { 'external' } },
+})
+newoption({
+    trigger = 'with_rive_opus',
+    description = 'Decodes CELT only Ogg Opus audio. Link rive_opus too.',
+})
+newoption({
+    trigger = 'with_rive_audio_imports',
+    description = 'Also decodes what our converter never writes: Ogg FLAC, AIFF, W64, RF64, RIFX and MPEG layers I and II.',
+})
+newoption({
+    trigger = 'with_rive_layout',
+    description = 'Compiles in layout features.',
+})
+-- Filters rather than _OPTIONS checks, since hosts set these options after
+-- loading this.
+filter({ 'options:with_rive_scripting' })
+do
+    defines({ 'WITH_RIVE_SCRIPTING' })
+end
+-- The wasm backend carries no Luau in any capacity; every other backend
+-- keeps it, and 'both' runs the two side by side for differential tools.
+filter({ 'options:with_rive_scripting', 'options:not scripting_vm=wasm' })
+do
+    defines({ 'WITH_RIVE_SCRIPTING_LUAU' })
+end
+for _, vm in ipairs({ 'wasm', 'both' }) do
+    filter({ 'options:with_rive_scripting', 'options:scripting_vm=' .. vm })
+    do
+        defines({ 'WITH_RIVE_SCRIPTING_WASM' })
+    end
+end
+filter({ 'options:with_rive_text' })
+do
+    defines({ 'WITH_RIVE_TEXT' })
+end
+filter({ 'options:with_rive_audio=system' })
+do
+    defines({ 'WITH_RIVE_AUDIO', 'MA_NO_RESOURCE_MANAGER' })
+end
+filter({ 'options:with_rive_audio=external' })
+do
+    defines({
+        'WITH_RIVE_AUDIO',
+        'EXTERNAL_RIVE_AUDIO_ENGINE',
+        'MA_NO_DEVICE_IO',
+        'MA_NO_RESOURCE_MANAGER',
+    })
+end
+filter({ 'options:with_rive_opus' })
+do
+    defines({ 'WITH_RIVE_OPUS' })
+end
+filter({ 'options:with_rive_layout' })
+do
+    defines({ 'WITH_RIVE_LAYOUT' })
+end
+filter({})
 
 newoption({ trigger = 'with_microprofile', description = 'use microprofile profiler' })
 if _OPTIONS['with_microprofile'] then
@@ -184,6 +282,13 @@ do
     -- Edit & continue and incremental link are not compatible with ASAN in MSVC.
     editandcontinue('Off')
     flags({ 'NoIncrementalLink' })
+end
+
+-- Premake beta2, which some workflows install, has no Thread value for sanitize.
+filter({ 'options:with-tsan', 'system:not windows' })
+do
+    buildoptions({ '-fsanitize=thread' })
+    linkoptions({ '-fsanitize=thread' })
 end
 
 filter({ 'options:with_ubsan', 'system:not windows' })
@@ -231,6 +336,18 @@ do
     else
         -- Deprecated way of turning on LTO, for older versions of premake.
         flags({ 'LinkTimeOptimization' })
+    end
+end
+
+if _OPTIONS['arch'] == 'universal' then
+    -- ar updates an archive in place, which it refuses once the archive is
+    -- fat, so an incremental universal build writes each one afresh.
+    local base_gettoolname = premake.tools.clang.gettoolname
+    function premake.tools.clang.gettoolname(cfg, tool)
+        if tool == 'ar' then
+            return 'rm -f $out && ar'
+        end
+        return base_gettoolname(cfg, tool)
     end
 end
 
@@ -526,53 +643,48 @@ if _OPTIONS['for_android'] then
 
     pic('on') -- Position-independent code is required for NDK libraries.
 
-    -- Detect the NDK.
-    local EXPECTED_NDK_VERSION = 'r27c'
-    local NDK_LONG_VERSION_STRING = "27.2.12479018"
-    if _OPTIONS['for_unreal'] then
-        EXPECTED_NDK_VERSION = '25.1.8937393'
-        NDK_LONG_VERSION_STRING = '25.1.8937393'
-    end
+    -- Android builds use r27d. Other integrations still build the runtime with r27c.
+    -- Once those integrations move to r27d, the guard can require r27d alone.
+    local supported_ndks = {
+        r27c = '27.2.12479018',
+        r27d = '27.3.13750724',
+    }
     ndk = os.getenv('NDK_PATH') or os.getenv('ANDROID_NDK') or '<undefined>'
-    local ndk_version = '<undetected>'
-    local ndk_long_version = '<undetected>'
+    local release_name, revision
     local f = io.open(ndk .. '/source.properties', 'r')
     if f then
         for line in f:lines() do
-            local match = line:match('^Pkg.ReleaseName = (.+)$')
-            if match then
-                ndk_version = match
-                break
-            end
-            match = line:match('^Pkg.Revision = (.+)$')
-            if match then
-                ndk_long_version = match
-                break
-            end
+            release_name = release_name or line:match('^Pkg%.ReleaseName%s*=%s*(%S+)')
+            revision = revision or line:match('^Pkg%.Revision%s*=%s*(%S+)')
         end
         f:close()
     end
-    if ndk_version ~= EXPECTED_NDK_VERSION and ndk_long_version ~= NDK_LONG_VERSION_STRING then
+
+    -- Some distributions only provide one of the two identifiers.
+    local supported = false
+    for name, number in pairs(supported_ndks) do
+        if (release_name == name or revision == number)
+            and (not release_name or release_name == name)
+            and (not revision or revision == number) then
+            supported = true
+            break
+        end
+    end
+    if not supported then
         print()
-        print('** Rive requires Android NDK version ' .. EXPECTED_NDK_VERSION .. ' **')
+        print('** Rive requires Android NDK r27c or r27d **')
         print()
         print('To install via Android Studio:')
         print('  - Settings > SDK Manager > SDK Tools')
         print('  - Check "Show Package Details" at the bottom')
-        print('  - Select '..NDK_LONG_VERSION_STRING..' under "NDK (Side by side)"')
+        print('  - Select '..supported_ndks.r27d..' under "NDK (Side by side)"')
         print('  - Note the value of "Android SDK Location"')
         print()
-        print('Then set the ANDROID_NDK environment variable:')
-        print('  - export ANDROID_NDK="<Android SDK Location>/ndk/'..NDK_LONG_VERSION_STRING..'"')
+        print('Then set the NDK_PATH environment variable:')
+        print('  - export NDK_PATH="<Android SDK Location>/ndk/'..supported_ndks.r27d..'"')
         print()
-        error(
-            'Unsupported Android NDK\n  ndk: '
-                .. ndk
-                .. '\n  version: '
-                .. ndk_version
-                .. '\n  expected: '
-                .. EXPECTED_NDK_VERSION
-        )
+        error(string.format('Unsupported Android NDK at %s (name: %s, revision: %s); expected r27c or r27d',
+            ndk, release_name or '<undetected>', revision or '<undetected>'))
     end
 
     local ndk_toolchain = ndk .. '/toolchains/llvm/prebuilt'
@@ -781,6 +893,16 @@ if os.host() == 'macosx' then
         buildoptions({
             '-mmacosx-version-min=11.0',
         })
+        -- Pass the deployment target at LINK time too. Without this, the linker
+        -- stamps LC_BUILD_VERSION.minos from the build host's SDK, so a dylib
+        -- built against a newer SDK can advertise a higher min OS version and
+        -- fail to load on older macOS versions.
+        --
+        -- Note: buildoptions affects compilation only (e.g., availability macros)
+        -- and does not influence the link step that stamps the final dylib.
+        linkoptions({
+            '-mmacosx-version-min=11.0',
+        })
     end
 
     filter({ 'system:macosx', 'options:arch=host', 'action:xcode4' })
@@ -906,7 +1028,8 @@ if _OPTIONS['arch'] == 'wasm' or _OPTIONS['arch'] == 'js' then
 
     filter({ 'options:arch=wasm', 'options:no-wasm-simd' })
     do
-        linkoptions({ '-s MIN_SAFARI_VERSION=120000' })
+        -- 120200 (Safari 12.2) is the oldest emsdk >=4.0 supports; was 120000.
+        linkoptions({ '-s MIN_SAFARI_VERSION=120200' })
     end
 
     filter('options:arch=js')

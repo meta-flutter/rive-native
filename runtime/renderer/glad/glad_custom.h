@@ -71,6 +71,39 @@ GLAPI PFNGLGETFRAMEBUFFERPIXELLOCALSTORAGEPARAMETERIVANGLEPROC glad_glGetFramebu
 #define glGetFramebufferPixelLocalStorageParameterivANGLE glad_glGetFramebufferPixelLocalStorageParameterivANGLE
 #endif /* GL_ANGLE_shader_pixel_local_storage */
 
+// glCopyImageSubData under whichever name the context has it: desktop GL 4.3
+// or ARB_copy_image, GLES 3.2, EXT_copy_image or OES_copy_image.
+GLAPI int GLAD_RIVE_copy_image;
+typedef void (GLAD_API_PTR* PFNGLCOPYIMAGESUBDATARIVEPROC) (GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth);
+GLAPI PFNGLCOPYIMAGESUBDATARIVEPROC glad_glCopyImageSubDataRIVE;
+#define glCopyImageSubDataRIVE glad_glCopyImageSubDataRIVE
+
+// glTextureView under whichever name the context has it: desktop GL 4.3 or
+// ARB_texture_view, OES_texture_view or EXT_texture_view.
+GLAPI int GLAD_RIVE_texture_view;
+typedef void (GLAD_API_PTR* PFNGLTEXTUREVIEWRIVEPROC) (GLuint texture, GLenum target, GLuint origtexture, GLenum internalformat, GLuint minlevel, GLuint numlevels, GLuint minlayer, GLuint numlayers);
+GLAPI PFNGLTEXTUREVIEWRIVEPROC glad_glTextureViewRIVE;
+#define glTextureViewRIVE glad_glTextureViewRIVE
+
+// Blend and color mask per draw buffer under whichever names the context has
+// them: desktop GL 4.0, GLES 3.2, OES_draw_buffers_indexed or
+// EXT_draw_buffers_indexed.
+GLAPI int GLAD_RIVE_draw_buffers_indexed;
+typedef void (GLAD_API_PTR* PFNGLENABLEIRIVEPROC) (GLenum target, GLuint index);
+typedef void (GLAD_API_PTR* PFNGLBLENDFUNCSEPARATEIRIVEPROC) (GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+typedef void (GLAD_API_PTR* PFNGLBLENDEQUATIONSEPARATEIRIVEPROC) (GLuint buf, GLenum modeRGB, GLenum modeAlpha);
+typedef void (GLAD_API_PTR* PFNGLCOLORMASKIRIVEPROC) (GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+GLAPI PFNGLENABLEIRIVEPROC glad_glEnableiRIVE;
+#define glEnableiRIVE glad_glEnableiRIVE
+GLAPI PFNGLENABLEIRIVEPROC glad_glDisableiRIVE;
+#define glDisableiRIVE glad_glDisableiRIVE
+GLAPI PFNGLBLENDFUNCSEPARATEIRIVEPROC glad_glBlendFuncSeparateiRIVE;
+#define glBlendFuncSeparateiRIVE glad_glBlendFuncSeparateiRIVE
+GLAPI PFNGLBLENDEQUATIONSEPARATEIRIVEPROC glad_glBlendEquationSeparateiRIVE;
+#define glBlendEquationSeparateiRIVE glad_glBlendEquationSeparateiRIVE
+GLAPI PFNGLCOLORMASKIRIVEPROC glad_glColorMaskiRIVE;
+#define glColorMaskiRIVE glad_glColorMaskiRIVE
+
 #ifndef GL_ANGLE_polygon_mode
 #define GL_ANGLE_polygon_mode 1
 #define GL_POLYGON_MODE_ANGLE 0x0B40

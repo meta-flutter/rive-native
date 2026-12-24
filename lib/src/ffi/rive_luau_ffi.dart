@@ -17,7 +17,6 @@ import 'package:rive_native/utilities.dart';
 final DynamicLibrary _nativeLib = DynamicLibraryHelper.nativeLib;
 
 typedef LuaCFunction = Int32 Function(Pointer<Void>);
-typedef LuaContinuation = Int32 Function(Pointer<Void>, Int32);
 
 // ============================================================================
 // New ScriptingVM-based API
@@ -39,6 +38,13 @@ final Pointer<Void> Function(
 // Destroys a ScriptingVM, cleaning up both state and context.
 final void Function(Pointer<Void>) _riveVMDestroy = _nativeLib
     .lookup<NativeFunction<Void Function(Pointer<Void>)>>('riveVMDestroy')
+    .asFunction();
+
+// Stops a ScriptingVM calling the Dart callbacks its state gave it, which
+// may outlive that state: a file it was handed holds it too.
+final void Function(Pointer<Void>) _riveVMRevokeHostCallbacks = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+        'riveVMRevokeHostCallbacks')
     .asFunction();
 
 // Gets the lua_State* from a ScriptingVM.
@@ -305,6 +311,76 @@ final void Function(
         )
         .asFunction();
 
+final void Function(Pointer<Void> state, int index, Pointer<Void> artboard,
+        double xx, double xy, double yx, double yy, double tx, double ty)
+    _riveLuaDrawArtboardToStackRenderer = _nativeLib
+        .lookup<
+            NativeFunction<
+                Void Function(Pointer<Void>, Int32, Pointer<Void>, Float, Float,
+                    Float, Float, Float, Float)>>(
+          'riveLuaDrawArtboardToStackRenderer',
+        )
+        .asFunction();
+
+final Pointer<Void> Function() _riveLuaMakeTransitionLease = _nativeLib
+    .lookup<NativeFunction<Pointer<Void> Function()>>(
+      'riveLuaMakeTransitionLease',
+    )
+    .asFunction();
+
+final void Function(Pointer<Void> lease) _riveLuaEndTransitionLease = _nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+      'riveLuaEndTransitionLease',
+    )
+    .asFunction();
+
+final void Function(
+        Pointer<Void> state, Pointer<Void> lease, Pointer<Void> artboard)
+    _riveLuaPushTransitionArtboard = _nativeLib
+        .lookup<
+            NativeFunction<
+                Void Function(Pointer<Void>, Pointer<Void>, Pointer<Void>)>>(
+          'riveLuaPushTransitionArtboard',
+        )
+        .asFunction();
+
+class FFITransitionLease extends TransitionLease {
+  Pointer<Void> pointer;
+  FFITransitionLease(this.pointer);
+
+  @override
+  bool get ended => pointer.address == 0;
+
+  @override
+  void end() {
+    if (pointer.address == 0) {
+      return;
+    }
+    _riveLuaEndTransitionLease(pointer);
+    pointer = nullptr;
+  }
+}
+
+final void Function(Pointer<Void> state, Pointer<Uint8> data, int size)
+    _riveLuaPushBuffer = _nativeLib
+        .lookup<
+            NativeFunction<
+                Void Function(Pointer<Void>, Pointer<Uint8>, Uint64)>>(
+          'riveLuaPushBuffer',
+        )
+        .asFunction();
+
+final Pointer<Uint8> Function(
+        Pointer<Void> state, int index, Pointer<Uint64> outSize)
+    _riveLuaToBuffer = _nativeLib
+        .lookup<
+            NativeFunction<
+                Pointer<Uint8> Function(
+                    Pointer<Void>, Int32, Pointer<Uint64>)>>(
+          'riveLuaToBuffer',
+        )
+        .asFunction();
+
 final Pointer<Void> Function(
   Pointer<Void> state,
   Pointer<Void> viewModelInstanceValue,
@@ -416,22 +492,20 @@ final void Function(
                 Pointer<Void>)>>('riveLuaPushPath')
     .asFunction();
 
+// Pushes a Dart function as a closure that reaches it through the VM, so
+// [_riveVMRevokeHostCallbacks] can cut it off.
 final void Function(
   Pointer<Void> state,
   Pointer<NativeFunction<LuaCFunction>>,
   Pointer<Utf8>,
-  int,
-  Pointer<NativeFunction<LuaContinuation>>,
-) _riveLuaPushClosure = _nativeLib
+) _riveLuaPushHostFunction = _nativeLib
     .lookup<
         NativeFunction<
             Void Function(
               Pointer<Void>,
               Pointer<NativeFunction<LuaCFunction>>,
               Pointer<Utf8>,
-              Int32,
-              Pointer<NativeFunction<LuaContinuation>>,
-            )>>('lua_pushcclosurek')
+            )>>('riveLuaPushHostFunction')
     .asFunction();
 
 final void Function(Pointer<Void>, int, int) _riveLuaCall = _nativeLib
@@ -457,6 +531,13 @@ final int Function(Pointer<Void> state, int idx) _riveLuaRef = _nativeLib
 final void Function(Pointer<Void> state, int idx) _riveLuaUnref = _nativeLib
     .lookup<NativeFunction<Void Function(Pointer<Void>, Int32)>>('lua_unref')
     .asFunction();
+
+final void Function(Pointer<Void> state, int idx, int n) _riveLuaRawSeti =
+    _nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Int32, Int32)>>(
+          'lua_rawseti',
+        )
+        .asFunction();
 
 final int Function(Pointer<Void> state, int idx, int n) _riveLuaRawGeti =
     _nativeLib
@@ -494,12 +575,31 @@ final Pointer<Void> Function(Pointer<Void> state, int)
         )
         .asFunction();
 
-final Pointer<Void> Function(Pointer<Void> state, int id, double x, double y)
-    _riveLuaPushPointerEvent = _nativeLib
+final Pointer<Void> Function(Pointer<Void> state, int id, double x, double y,
+        int hitType, double timeStamp) _riveLuaPushPointerEvent =
+    _nativeLib
         .lookup<
             NativeFunction<
-                Pointer<Void> Function(Pointer<Void>, Uint8, Float,
-                    Float)>>('riveLuaPushPointerEvent')
+                Pointer<Void> Function(Pointer<Void>, Uint8, Float, Float,
+                    Int32, Float)>>('riveLuaPushPointerEvent')
+        .asFunction();
+
+final Pointer<Void> Function(Pointer<Void> state, int id, double x, double y,
+        double dx, double dy, int phase, bool precise, double timeStamp)
+    _riveLuaPushScrollEvent = _nativeLib
+        .lookup<
+            NativeFunction<
+                Pointer<Void> Function(Pointer<Void>, Int32, Float, Float,
+                    Float, Float, Int32, Bool, Float)>>(
+          'riveLuaPushScrollEvent',
+        )
+        .asFunction();
+
+final int Function(Pointer<Void> event) _riveLuaScrollEventHitResult =
+    _nativeLib
+        .lookup<NativeFunction<Uint8 Function(Pointer<Void>)>>(
+          'riveLuaScrollEventHitResult',
+        )
         .asFunction();
 
 final Pointer<Void> Function(Pointer<Void> state, int id, double x, double y,
@@ -657,6 +757,27 @@ final int Function(Pointer<Void> state) _riveLuaPointerEventHitResult =
         )
         .asFunction();
 
+final int Function(Pointer<Void> event) _riveLuaKeyboardInvocationHitResult =
+    _nativeLib
+        .lookup<NativeFunction<Uint8 Function(Pointer<Void>)>>(
+          'riveLuaKeyboardInvocationHitResult',
+        )
+        .asFunction();
+
+final int Function(Pointer<Void> event) _riveLuaTextInputInvocationHitResult =
+    _nativeLib
+        .lookup<NativeFunction<Uint8 Function(Pointer<Void>)>>(
+          'riveLuaTextInputInvocationHitResult',
+        )
+        .asFunction();
+
+final int Function(Pointer<Void> state, Pointer<Void> invocation)
+    _riveLuaEndListenerInvocation = _nativeLib
+        .lookup<NativeFunction<Uint8 Function(Pointer<Void>, Pointer<Void>)>>(
+          'riveLuaEndListenerInvocation',
+        )
+        .asFunction();
+
 final Pointer<Void> Function(Pointer<Void> state, int idx) _riveLuaToDataValue =
     _nativeLib
         .lookup<NativeFunction<Pointer<Void> Function(Pointer<Void>, Int32)>>(
@@ -683,6 +804,11 @@ final void Function(Pointer<Void>) _riveLuaClearStateWithFile = nativeLib
     .lookup<NativeFunction<Void Function(Pointer<Void>)>>('clearScriptingVM')
     .asFunction();
 
+final void Function(Pointer<Void>, double) _riveVMDisplayScale = nativeLib
+    .lookup<NativeFunction<Void Function(Pointer<Void>, Float)>>(
+        'riveVMDisplayScale')
+    .asFunction();
+
 final int Function(Pointer<Void> state, Pointer<Void> dataContext)
     _riveLuaPushDataContextViewModel = _nativeLib
         .lookup<NativeFunction<Uint8 Function(Pointer<Void>, Pointer<Void>)>>(
@@ -697,6 +823,20 @@ final int Function(Pointer<Void> state, Pointer<Void> dataContext)
         )
         .asFunction();
 
+final int Function(Pointer<Void> state, Pointer<Void> viewModelInstance)
+    _riveLuaPushViewModelInstance = _nativeLib
+        .lookup<NativeFunction<Uint8 Function(Pointer<Void>, Pointer<Void>)>>(
+          'riveLuaPushViewModelInstance',
+        )
+        .asFunction();
+
+final int Function(Pointer<Void> state, Pointer<Void> file)
+    _riveLuaPushGlobalViewModelNames = _nativeLib
+        .lookup<NativeFunction<Uint8 Function(Pointer<Void>, Pointer<Void>)>>(
+          'riveLuaPushGlobalViewModelNames',
+        )
+        .asFunction();
+
 final void Function(Pointer<Void> state, int timeoutMs)
     _riveLuaSetExecutionTimeout = _nativeLib
         .lookup<NativeFunction<Void Function(Pointer<Void>, Int32)>>(
@@ -704,9 +844,29 @@ final void Function(Pointer<Void> state, int timeoutMs)
         )
         .asFunction();
 
+final void Function(Pointer<Void> state, int tag) _riveLuaSetPropertyOwnerTag =
+    _nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Uint32)>>(
+          'riveLuaSetPropertyOwnerTag',
+        )
+        .asFunction();
+
+final void Function(Pointer<Void> state, int tag)
+    _riveLuaDisposeOrphanProperties = _nativeLib
+        .lookup<NativeFunction<Void Function(Pointer<Void>, Uint32)>>(
+          'riveLuaDisposeOrphanProperties',
+        )
+        .asFunction();
+
 final int Function(Pointer<Void> state) _riveLuaGetExecutionTimeout = _nativeLib
     .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
       'riveLuaGetExecutionTimeout',
+    )
+    .asFunction();
+
+final bool Function(Pointer<Void> state) _riveLuaBudgetExceeded = _nativeLib
+    .lookup<NativeFunction<Bool Function(Pointer<Void>)>>(
+      'riveLuaBudgetExceeded',
     )
     .asFunction();
 
@@ -775,14 +935,6 @@ final int Function(Pointer<Void> state, int width, int height)
         )
         .asFunction();
 
-// Begins / ends a GPU frame for scripted GPU canvas draw calls.
-final void Function(Pointer<Void>) _riveGPUBeginFrame = _nativeLib
-    .lookup<NativeFunction<Void Function(Pointer<Void>)>>('riveGPUBeginFrame')
-    .asFunction();
-
-final void Function(Pointer<Void>) _riveGPUEndFrame = _nativeLib
-    .lookup<NativeFunction<Void Function(Pointer<Void>)>>('riveGPUEndFrame')
-    .asFunction();
 
 final void Function(
         Pointer<Void> state, Pointer<Utf8> name, Pointer<Uint8> data, int size)
@@ -807,32 +959,6 @@ final int Function(Pointer<Void> state, Pointer<Void> audioSource)
                 )>>('riveLuaPushAudioSource')
         .asFunction();
 
-final void Function(Pointer<Void> state) _riveLuaEnableDrawCanvasPhase =
-    _nativeLib
-        .lookup<
-            NativeFunction<
-                Void Function(
-                  Pointer<Void>,
-                )>>('riveLuaEnableDrawCanvasPhase')
-        .asFunction();
-
-final void Function(Pointer<Void> state) _riveLuaDisableDrawCanvasPhase =
-    _nativeLib
-        .lookup<
-            NativeFunction<
-                Void Function(
-                  Pointer<Void>,
-                )>>('riveLuaDisableDrawCanvasPhase')
-        .asFunction();
-
-final void Function(Pointer<Void> state) _riveLuaAdvanceDetachedViewModels =
-    _nativeLib
-        .lookup<
-            NativeFunction<
-                Void Function(
-                  Pointer<Void>,
-                )>>('riveLuaAdvanceDetachedViewModels')
-        .asFunction();
 
 // Compiles a shader from the in-memory RSTB registry and pushes it as a
 // ScriptedShader userdata. Returns 1 on success, 0 if not found.
@@ -856,6 +982,14 @@ final int Function(Pointer<Void> state) _riveLuaPushGPUFeatures = _nativeLib
 final int Function(Pointer<Void> state) _riveLuaDecodeImage = _nativeLib
     .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
       'riveLuaDecodeImage',
+    )
+    .asFunction();
+
+// Forwards to context_loadImage_impl. Reads the buffer from Lua stack
+// position 2 and returns a Promise of an Image. Returns 1 (promise pushed) or 0.
+final int Function(Pointer<Void> state) _riveLuaLoadImage = _nativeLib
+    .lookup<NativeFunction<Int32 Function(Pointer<Void>)>>(
+      'riveLuaLoadImage',
     )
     .asFunction();
 
@@ -890,7 +1024,8 @@ final void Function(Pointer<Void> state) _riveLuaStartPlayback = _nativeLib
             )>>('riveLuaStartPlayback')
     .asFunction();
 
-class LuauStateFFI extends LuauState implements RiveFFIReference {
+class LuauStateFFI extends LuauState
+    implements RiveFFIReference, LuauStateDiagnostics {
   /// Pointer to ScriptingVM* (owns both lua_State and ScriptingContext)
   Pointer<Void> _vmPtr;
 
@@ -949,11 +1084,28 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
   Pointer<Void> get pointer => _vmPtr;
 
   @override
+  void displayScale(double scale) {
+    _displayScale = scale;
+    if (_vmPtr.address == 0) {
+      return;
+    }
+    _riveVMDisplayScale(_vmPtr, scale);
+  }
+
+  double _displayScale = 1;
+
+  @override
+  double get currentDisplayScale => _displayScale;
+
+  @override
   int get nativeAddress => _vmPtr.address;
 
   @override
   bool get isDisposed =>
       _vmPtr.address == 0 && (_cachedStatePtr?.address ?? 0) == 0;
+
+  @override
+  int get retainedFunctionCount => _nativeCallables.length;
 
   /// For backward compatibility, also expose nativePtr
   @Deprecated('Use pointer instead')
@@ -990,7 +1142,22 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
   }
 
   @override
+  int pushViewModelInstance(InternalViewModelInstance instance) {
+    final ptr = (instance as FFIRiveInternalViewModelInstance).pointer;
+    return _riveLuaPushViewModelInstance(_statePtr, ptr);
+  }
+
+  @override
+  int pushGlobalViewModelNames(File file) {
+    final ptr = (file as RiveFFIReference).pointer;
+    return _riveLuaPushGlobalViewModelNames(_statePtr, ptr);
+  }
+
+  @override
   void dispose() {
+    // A file this state was handed keeps the VM after the release below, and
+    // its scripts may still call the functions closed after it.
+    _riveVMRevokeHostCallbacks(_vmPtr);
     _riveVMDestroy(_vmPtr);
     _vmPtr = Pointer.fromAddress(0);
     _cachedStatePtr = null;
@@ -1102,12 +1269,10 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
       exceptionalReturn: 0,
     );
     _nativeCallables.add(ff);
-    _riveLuaPushClosure(
+    _riveLuaPushHostFunction(
       _statePtr,
       ff.nativeFunction,
       toNativeString(debugName),
-      0,
-      nullptr,
     );
   }
 
@@ -1214,6 +1379,57 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
   }
 
   @override
+  void drawArtboardToStackRenderer(
+      int rendererIndex, Artboard artboard, Mat2D worldTransform) {
+    final pointer = (artboard as RiveFFIReference).pointer;
+    if (pointer.address == 0) {
+      return;
+    }
+    _riveLuaDrawArtboardToStackRenderer(
+        _statePtr,
+        rendererIndex,
+        pointer,
+        worldTransform[0],
+        worldTransform[1],
+        worldTransform[2],
+        worldTransform[3],
+        worldTransform[4],
+        worldTransform[5]);
+  }
+
+  @override
+  TransitionLease makeTransitionLease() =>
+      FFITransitionLease(_riveLuaMakeTransitionLease());
+
+  @override
+  void pushTransitionArtboard(TransitionLease lease, Artboard artboard) {
+    _riveLuaPushTransitionArtboard(
+        _statePtr,
+        (lease as FFITransitionLease).pointer,
+        (artboard as RiveFFIReference).pointer);
+  }
+
+  @override
+  void pushBuffer(Uint8List bytes) {
+    final data = calloc<Uint8>(bytes.length);
+    data.asTypedList(bytes.length).setAll(0, bytes);
+    _riveLuaPushBuffer(_statePtr, data, bytes.length);
+    calloc.free(data);
+  }
+
+  @override
+  Uint8List? bufferAt(int index) {
+    final sizeOut = calloc<Uint64>();
+    final data = _riveLuaToBuffer(_statePtr, index, sizeOut);
+    final size = sizeOut.value;
+    calloc.free(sizeOut);
+    if (data == nullptr) {
+      return null;
+    }
+    return Uint8List.fromList(data.asTypedList(size));
+  }
+
+  @override
   void pushViewModelInstanceValue(InternalViewModelInstanceValue value) {
     _riveLuaPushViewModelInstanceValue(
       _statePtr,
@@ -1256,6 +1472,9 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
   LuauType rawGeti(int idx, int n) {
     return LuauType.fromNative(_riveLuaRawGeti(_statePtr, idx, n));
   }
+
+  @override
+  void rawSeti(int idx, int n) => _riveLuaRawSeti(_statePtr, idx, n);
 
   @override
   int ref(int idx) => _riveLuaRef(_statePtr, idx);
@@ -1325,57 +1544,95 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
       );
 
   @override
-  PointerEvent pushPointerEvent(int id, Vec2D position) => FFIPointerEvent(
-        _riveLuaPushPointerEvent(_statePtr, id, position.x, position.y),
+  PointerEvent pushPointerEvent(int id, Vec2D position,
+          {int hitType = -1, double timeStamp = 0}) =>
+      FFIPointerEvent(
+        _riveLuaPushPointerEvent(
+            _statePtr, id, position.x, position.y, hitType, timeStamp),
       );
 
   @override
-  void pushPointerListenerInvocation(int id, Vec2D position,
-      Vec2D previousPosition, int listenerType, double timeStamp) {
-    _riveLuaPushPointerListenerInvocation(
-      _statePtr,
-      id,
-      position.x,
-      position.y,
-      previousPosition.x,
-      previousPosition.y,
-      listenerType,
-      timeStamp,
+  ScriptScrollEvent pushScrollEvent(int id, Vec2D position, ScrollEvent event,
+          {double timeStamp = 0}) =>
+      FFIScriptScrollEvent(
+        _riveLuaPushScrollEvent(
+            _statePtr,
+            id,
+            position.x,
+            position.y,
+            event.delta.x,
+            event.delta.y,
+            event.phase.index,
+            event.precise,
+            timeStamp),
+      );
+
+  @override
+  ScriptedListenerInvocation pushPointerListenerInvocation(int id,
+      Vec2D position, Vec2D previousPosition, int listenerType,
+      double timeStamp) {
+    final statePtr = _statePtr;
+    return FFIScriptedListenerInvocation(
+      statePtr,
+      _riveLuaPushPointerListenerInvocation(
+        statePtr,
+        id,
+        position.x,
+        position.y,
+        previousPosition.x,
+        previousPosition.y,
+        listenerType,
+        timeStamp,
+      ),
     );
   }
 
   @override
-  void pushKeyboardListenerInvocation(
+  ScriptedListenerInvocation pushKeyboardListenerInvocation(
       int key, int modifiers, bool isPressed, bool isRepeat) {
-    _riveLuaPushKeyboardListenerInvocation(
-      _statePtr,
-      key,
-      modifiers,
-      isPressed ? 1 : 0,
-      isRepeat ? 1 : 0,
+    final statePtr = _statePtr;
+    return FFIScriptedListenerInvocation(
+      statePtr,
+      _riveLuaPushKeyboardListenerInvocation(
+        statePtr,
+        key,
+        modifiers,
+        isPressed ? 1 : 0,
+        isRepeat ? 1 : 0,
+      ),
     );
   }
 
   @override
-  void pushScriptedKeyboardInvocation(
+  ScriptedInputEvent pushScriptedKeyboardInvocation(
       int key, int modifiers, bool isPressed, bool isRepeat) {
-    _riveLuaPushScriptedKeyboardInvocation(
-      _statePtr,
-      key,
-      modifiers,
-      isPressed ? 1 : 0,
-      isRepeat ? 1 : 0,
+    return FFIScriptedInputEvent(
+      _riveLuaPushScriptedKeyboardInvocation(
+        _statePtr,
+        key,
+        modifiers,
+        isPressed ? 1 : 0,
+        isRepeat ? 1 : 0,
+      ),
+      _riveLuaKeyboardInvocationHitResult,
     );
   }
 
   @override
-  void pushTextInputListenerInvocation(String text) {
-    _riveLuaPushTextInputListenerInvocation(_statePtr, toNativeString(text));
+  ScriptedListenerInvocation pushTextInputListenerInvocation(String text) {
+    final statePtr = _statePtr;
+    return FFIScriptedListenerInvocation(
+      statePtr,
+      _riveLuaPushTextInputListenerInvocation(statePtr, toNativeString(text)),
+    );
   }
 
   @override
-  void pushScriptedTextInputInvocation(String text) {
-    _riveLuaPushScriptedTextInputInvocation(_statePtr, toNativeString(text));
+  ScriptedInputEvent pushScriptedTextInputInvocation(String text) {
+    return FFIScriptedInputEvent(
+      _riveLuaPushScriptedTextInputInvocation(_statePtr, toNativeString(text)),
+      _riveLuaTextInputInvocationHitResult,
+    );
   }
 
   @override
@@ -1575,11 +1832,6 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
     return _riveLuaPushGPUCanvas(_statePtr, width, height);
   }
 
-  @override
-  void gpuBeginFrame() => _riveGPUBeginFrame(_statePtr);
-
-  @override
-  void gpuEndFrame() => _riveGPUEndFrame(_statePtr);
 
   @override
   RenderPath? renderPath(ScriptedPath scriptedPath, RenderPath path) {
@@ -1588,6 +1840,10 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
       _statePtr,
       (scriptedPath as FFIScriptedPath).pointer,
     );
+    // pathAt() yields nullptr for anything that isn't a Path/PathData.
+    if (renderPathPointer == nullptr) {
+      return null;
+    }
     final ffRenderPath = rive_renderer.FFIRenderPath.fromPointer(
       riveFactory,
       renderPathPointer,
@@ -1600,7 +1856,18 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
       _riveLuaSetExecutionTimeout(_statePtr, timeoutMs);
 
   @override
+  void setPropertyOwnerTag(int tag) =>
+      _riveLuaSetPropertyOwnerTag(_statePtr, tag);
+
+  @override
+  void disposeOrphanProperties(int tag) =>
+      _riveLuaDisposeOrphanProperties(_statePtr, tag);
+
+  @override
   int getExecutionTimeout() => _riveLuaGetExecutionTimeout(_statePtr);
+
+  @override
+  bool get budgetExceeded => _riveLuaBudgetExceeded(_statePtr);
 
   @override
   void setGeneratorRef(int assetId, int ref) =>
@@ -1628,20 +1895,6 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
         _statePtr, (audioSource as AudioSourceFFI).nativePtr);
   }
 
-  @override
-  void enableDrawCanvasPhase() {
-    _riveLuaEnableDrawCanvasPhase(_statePtr);
-  }
-
-  @override
-  void disableDrawCanvasPhase() {
-    _riveLuaDisableDrawCanvasPhase(_statePtr);
-  }
-
-  @override
-  void advanceDetachedViewModels() {
-    _riveLuaAdvanceDetachedViewModels(_statePtr);
-  }
 
   @override
   int pushShader(String name) {
@@ -1657,6 +1910,11 @@ class LuauStateFFI extends LuauState implements RiveFFIReference {
   @override
   int decodeImage() {
     return _riveLuaDecodeImage(_statePtr);
+  }
+
+  @override
+  int loadImage() {
+    return _riveLuaLoadImage(_statePtr);
   }
 
   @override
@@ -1716,6 +1974,34 @@ class FFIPointerEvent extends PointerEvent {
   @override
   HitResult get hitResult =>
       HitResult.values[_riveLuaPointerEventHitResult(pointer)];
+}
+
+class FFIScriptScrollEvent extends ScriptScrollEvent {
+  final Pointer<Void> pointer;
+  FFIScriptScrollEvent(this.pointer);
+
+  @override
+  HitResult get hitResult =>
+      HitResult.values[_riveLuaScrollEventHitResult(pointer)];
+}
+
+class FFIScriptedInputEvent extends ScriptedInputEvent {
+  final Pointer<Void> pointer;
+  final int Function(Pointer<Void>) _readHitResult;
+  FFIScriptedInputEvent(this.pointer, this._readHitResult);
+
+  @override
+  HitResult get hitResult => HitResult.values[_readHitResult(pointer)];
+}
+
+class FFIScriptedListenerInvocation extends ScriptedListenerInvocation {
+  final Pointer<Void> state;
+  final Pointer<Void> pointer;
+  FFIScriptedListenerInvocation(this.state, this.pointer);
+
+  @override
+  HitResult endDispatch() =>
+      HitResult.values[_riveLuaEndListenerInvocation(state, pointer)];
 }
 
 class FFIScriptedDataValue extends ScriptedDataValue {

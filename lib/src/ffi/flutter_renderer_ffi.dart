@@ -4,6 +4,7 @@ import 'dart:ffi';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:meta/meta.dart';
 import 'package:rive_native/platform.dart';
 import 'package:rive_native/utilities.dart';
 import 'package:rive_native/src/buffered_render_path.dart';
@@ -25,7 +26,8 @@ typedef DrawPathPointer = Pointer<
         Void Function(Pointer<Void>, Uint64, Uint64, Float opacity)>>;
 typedef DrawImagePointer = Pointer<
     NativeFunction<
-        Void Function(Pointer<Void>, Uint64, Uint8 blendMode, Float opacity)>>;
+        Void Function(Pointer<Void>, Uint64, Uint8 samplerKey, Uint8 blendMode,
+            Float opacity)>>;
 typedef DrawMeshPointer = Pointer<
     NativeFunction<
         Void Function(
@@ -36,6 +38,7 @@ typedef DrawMeshPointer = Pointer<
             Uint64 indexBuffer,
             Uint32 vertexCount,
             Uint32 indexCount,
+            Uint8 samplerKey,
             Uint8 blendMode,
             Float opacity)>>;
 typedef UpdatePathPointer = Pointer<
@@ -133,6 +136,13 @@ final void Function(Pointer<Void>, int, int) _renderImageSetSize = nativeLib
     .lookup<NativeFunction<Void Function(Pointer<Void>, Uint32, Uint32)>>(
         'renderImageSetSize')
     .asFunction();
+final void Function(Pointer<Void>, int, int, int) _renderImageDecoded =
+    nativeLib
+        .lookup<
+            NativeFunction<
+                Void Function(Pointer<Void>, Uint64, Uint32,
+                    Uint32)>>('renderImageDecoded')
+        .asFunction();
 
 final Pointer<Void> Function(Pointer<Void>) _makeFlutterRenderImage = nativeLib
     .lookup<NativeFunction<Pointer<Void> Function(Pointer<Void>)>>(
@@ -147,13 +157,19 @@ class FFIFlutterFactoryImage {
   ui.Image? image;
   final Completer<RenderImage?>? completer;
   FFIFlutterFactoryImage() : completer = Completer();
+
+  /// Already decoded, so nothing waits on it.
+  FFIFlutterFactoryImage.decoded(this.image) : completer = null;
 }
 
 /// The Factory For the Flutter Renderer.
 class FFIFlutterFactory extends FFIFactory implements Finalizable {
   static final _finalizer = NativeFinalizer(_deleteFlutterFactoryNative);
 
-  static final List<FFIFlutterFactoryImage> _loadingImages = [];
+  /// Images decoded while a file loads, which that file decode waits for.
+  /// Null outside a load so unrelated decodes are not awaited, see
+  /// https://github.com/rive-app/rive-flutter/issues/658.
+  static List<FFIFlutterFactoryImage>? _loadingImages;
   static final images = HashMap<int, FFIFlutterFactoryImage>();
 
   static final _pathLookup = HashMap<int, ui.Path>();
@@ -161,10 +177,23 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
   static final _canvasLookup = HashMap<int, WeakReference<ui.Canvas>>();
   static final _vertexBufferLookup = HashMap<int, List<ui.Offset>>();
   static final _indexBufferLookup = HashMap<int, Uint16List>();
-  static get canvasLookup => _canvasLookup;
+  @visibleForTesting
+  static HashMap<int, WeakReference<ui.Canvas>> get canvasLookup =>
+      _canvasLookup;
 
   static Timer? _deleteTimer;
-  FFIFlutterFactory._() : super(_makeFlutterFactory()) {
+  FFIFlutterFactory._() : super(nullptr);
+
+  // Made on first use: reading Factory.flutter must not need the native
+  // library, so that File.decode can report a failed init.
+  @override
+  Pointer<Void> get pointer => _pointer ??= _makeNative();
+  @override
+  set pointer(Pointer<Void> value) => _pointer = value;
+  Pointer<Void>? _pointer;
+
+  Pointer<Void> _makeNative() {
+    final pointer = _makeFlutterFactory();
     if (!Platform.instance.isTesting) {
       _deleteTimer?.cancel();
       _deleteTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
@@ -194,13 +223,22 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
       Pointer.fromFunction(_deleteIndexBuffer),
       Pointer.fromFunction(_deleteRenderer),
     );
+    return pointer;
   }
 
+  // Backstop for an undisposed renderer. Runs up to 100 ms late, when a live
+  // renderer may own the address again, so it skips entries with a live canvas.
   static void _deleteRenderer(Pointer<Void> renderer) {
     if (_canvasLookup[renderer.address]?.target == null) {
       _canvasLookup.remove(renderer.address);
     }
   }
+
+  /// Drains the native deletion queue now. Under `flutter test` the periodic
+  /// drain timer is never started.
+  @visibleForTesting
+  static void processScheduledDeletions() =>
+      _processScheduledDeletions(instance.pointer);
 
   static void _deleteRenderPath(int path) {
     _pathLookup.remove(path);
@@ -222,6 +260,7 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
       int indices,
       int vertexCount,
       int indexCount,
+      int samplerKey,
       int blendModeValue,
       double opacity) {
     var image = FFIFlutterFactory.images[renderImage];
@@ -241,17 +280,18 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
     var uiCanvas = _canvasLookup[renderer.address]?.target;
     var uiImage = image?.image;
     if (uiImage != null && uiCanvas != null) {
+      var sampler = ImageSampler.fromKey(samplerKey);
       uiCanvas.drawVertices(
         drawVertices,
         ui.BlendMode.srcOver,
         ui.Paint()
           ..blendMode = ui.BlendMode.values[blendModeValue]
           ..color = ui.Color.fromRGBO(255, 255, 255, opacity)
-          ..filterQuality = ui.FilterQuality.high
+          ..filterQuality = _filterQuality(sampler)
           ..shader = ui.ImageShader(
             uiImage,
-            ui.TileMode.clamp,
-            ui.TileMode.clamp,
+            _tileMode(sampler.wrapX),
+            _tileMode(sampler.wrapY),
             Float64List.fromList(
               <double>[
                 1 / uiImage.width,
@@ -297,8 +337,24 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
     _indexBufferLookup[renderBuffer] = uiIndexBuffer;
   }
 
+  static ui.FilterQuality _filterQuality(ImageSampler sampler) =>
+      sampler.filter == ImageSamplerFilter.nearest
+          ? ui.FilterQuality.none
+          : ui.FilterQuality.high;
+
+  static ui.TileMode _tileMode(ImageSamplerWrap wrap) {
+    switch (wrap) {
+      case ImageSamplerWrap.repeat:
+        return ui.TileMode.repeated;
+      case ImageSamplerWrap.mirror:
+        return ui.TileMode.mirror;
+      case ImageSamplerWrap.clamp:
+        return ui.TileMode.clamp;
+    }
+  }
+
   static void _drawNativeImage(Pointer<Void> renderer, int renderImage,
-      int blendModeValue, double opacity) {
+      int samplerKey, int blendModeValue, double opacity) {
     var image = FFIFlutterFactory.images[renderImage];
 
     var uiCanvas = _canvasLookup[renderer.address]?.target;
@@ -310,7 +366,7 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
         ui.Offset.zero,
         ui.Paint()
           ..blendMode = ui.BlendMode.values[blendModeValue]
-          ..filterQuality = ui.FilterQuality.high
+          ..filterQuality = _filterQuality(ImageSampler.fromKey(samplerKey))
           ..color = ui.Color.fromRGBO(255, 255, 255, opacity),
       );
     }
@@ -416,6 +472,19 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
 
     if ((dirt & (PaintDirtFromNative.linear | PaintDirtFromNative.radial)) !=
         0) {
+      var xx = reader.readFloat32();
+      var xy = reader.readFloat32();
+      var yx = reader.readFloat32();
+      var yy = reader.readFloat32();
+      var tx = reader.readFloat32();
+      var ty = reader.readFloat32();
+      var gradientTransform = Float64List.fromList([
+        xx, xy, 0, 0,
+        yx, yy, 0, 0,
+        0, 0, 1, 0,
+        tx, ty, 0, 1,
+      ]);
+
       var stopCount = reader.readUint32();
       List<double> stops = [];
       List<ui.Color> colors = [];
@@ -430,7 +499,13 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
         var centerY = reader.readFloat32();
         var radius = reader.readFloat32();
         uiPaint.shader = ui.Gradient.radial(
-            ui.Offset(centerX, centerY), radius, colors, stops);
+          ui.Offset(centerX, centerY),
+          radius,
+          colors,
+          stops,
+          ui.TileMode.clamp,
+          gradientTransform,
+        );
       } else {
         var sx = reader.readFloat32();
         var sy = reader.readFloat32();
@@ -442,6 +517,8 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
           ui.Offset(ex, ey),
           colors,
           stops,
+          ui.TileMode.clamp,
+          gradientTransform,
         );
       }
     } else if ((dirt & PaintDirtFromNative.removeGradient) != 0) {
@@ -491,12 +568,15 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
   }
 
   @override
+  void startedDecodingFile() => _loadingImages = [];
+
+  @override
   Future<void> completedDecodingFile(bool success) async {
-    if (success) {
+    final loading = _loadingImages;
+    _loadingImages = null;
+    if (success && loading != null) {
       // these images belong to the RiveFile loaded, so wait for them to load before
       // completing the load.
-      var loading = List<FFIFlutterFactoryImage>.from(_loadingImages);
-      _loadingImages.clear();
       for (final image in loading) {
         var completer = image.completer;
         if (completer != null) {
@@ -507,14 +587,14 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
   }
 
   static void _deleteImage(int image) {
-    images.remove(image);
+    images.remove(image)?.image?.dispose();
   }
 
   @override
   Future<RenderImage?> decodeImage(Uint8List bytes) {
     final image = _makeFlutterRenderImage(pointer);
     var flutterImage = FFIFlutterFactoryImage();
-    FFIFlutterFactory._loadingImages.add(flutterImage);
+    FFIFlutterFactory._loadingImages?.add(flutterImage);
     images[_flutterRenderImageId(image)] = flutterImage;
     ui.decodeImageFromList(
       bytes,
@@ -527,10 +607,20 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
     return flutterImage.completer!.future;
   }
 
+  @override
+  Future<RenderImage?> makeImageFromUiImage(ui.Image image) async {
+    final clone = image.clone();
+    final renderImage = _makeFlutterRenderImage(pointer);
+    images[_flutterRenderImageId(renderImage)] =
+        FFIFlutterFactoryImage.decoded(clone);
+    _renderImageSetSize(renderImage, image.width, image.height);
+    return FFIRenderImage(renderImage);
+  }
+
   static void _decodeImageFromNative(
       Pointer<Void> image, int id, Pointer<Uint8> bytes, int size) {
     var flutterImage = FFIFlutterFactoryImage();
-    FFIFlutterFactory._loadingImages.add(flutterImage);
+    FFIFlutterFactory._loadingImages?.add(flutterImage);
     images[id] = flutterImage;
 
     // Copy it as the Flutter decoder is async.
@@ -540,8 +630,14 @@ class FFIFlutterFactory extends FFIFactory implements Finalizable {
       bytesList,
       (uiImage) {
         flutterImage.image = uiImage;
-        _renderImageSetSize(image, uiImage.width, uiImage.height);
+        // By id, as the native image may be gone by now.
+        _renderImageDecoded(
+            _instance.pointer, id, uiImage.width, uiImage.height);
         flutterImage.completer?.complete(null);
+        if (!identical(images[id], flutterImage)) {
+          // Deleted while decoding: nothing will draw or dispose it.
+          uiImage.dispose();
+        }
       },
     );
   }
@@ -566,6 +662,7 @@ final void Function(Pointer<Void>) _deleteFlutterRenderer =
     _deleteFlutterRendererNative.asFunction();
 
 class FlutterRendererFFI extends FFIRiveRenderer
+    with FlutterMaskRenderer
     implements Finalizable, FlutterRenderer {
   @override
   final ui.Canvas canvas;
@@ -576,7 +673,7 @@ class FlutterRendererFFI extends FFIRiveRenderer
           _makeFlutterRenderer((rive.Factory.flutter as FFIFactory).pointer),
           rive.Factory.flutter,
         ) {
-    FFIFlutterFactory.canvasLookup[pointer.address] = WeakReference(canvas);
+    FFIFlutterFactory._canvasLookup[pointer.address] = WeakReference(canvas);
     _finalizer.attach(this, pointer.cast(), detach: this);
   }
 
@@ -585,6 +682,8 @@ class FlutterRendererFFI extends FFIRiveRenderer
     if (pointer == nullptr) {
       return;
     }
+    // Not freed yet, so no other renderer can hold this address.
+    FFIFlutterFactory._canvasLookup.remove(pointer.address);
     _finalizer.detach(this);
     _deleteFlutterRenderer(pointer);
     pointer = nullptr;

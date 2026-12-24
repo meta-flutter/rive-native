@@ -296,10 +296,7 @@ AudioEngine? initAudioDevice(int channels, int sampleRate) {
 
 StreamingAudioSource loadAudioSource(Uint8List bytes) {
   var buffer = makeAudioSourceBuffer(bytes.length);
-  var data = buffer.ref.data;
-  for (int i = 0; i < bytes.length; i++) {
-    data[i] = bytes[i];
-  }
+  buffer.ref.data.asTypedList(bytes.length).setAll(0, bytes);
 
   var audioSourcePointer = makeAudioSource(buffer);
 

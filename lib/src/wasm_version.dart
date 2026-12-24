@@ -1,1 +1,1 @@
-const wasmVersion = '44.0.0';
+const wasmVersion = '51.0.0';

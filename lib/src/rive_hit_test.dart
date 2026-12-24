@@ -1,8 +1,12 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:meta/meta.dart';
 import 'package:rive_native/rive_native.dart' as rive;
 import 'package:rive_native/src/defaults.dart';
+import 'package:rive_native/src/pointer_lock.dart';
+import 'package:rive_native/src/wheel_momentum.dart';
 
 /// How to behave during hit tests on Rive Listeners (hit targets).
 enum RiveHitTestBehavior {
@@ -93,7 +97,120 @@ base mixin RivePointerEventMixin on rive.RivePainter {
     if (!rive.Mat2D.invert(inverseViewTransform, viewTransform)) {
       return rive.Vec2D();
     }
+    _viewScale = Offset(viewTransform[0], viewTransform[3]);
     return inverseViewTransform * rive.Vec2D.fromOffset(position);
+  }
+
+  // Logical pixels per artboard unit, as of the last [localToArtboard].
+  Offset? _viewScale;
+  Offset? _deviceScale;
+  rive.StateMachine? _deviceScaleMachine;
+
+  late final _pointerLock = PointerLockHost(
+    toArtboard: (delta) => rive.Vec2D.fromValues(
+        delta.dx / (_viewScale?.dx ?? 1), delta.dy / (_viewScale?.dy ?? 1)),
+    onMove: notifyListeners,
+  );
+
+  // A press ends by the id it began with, though the lock ends before it.
+  final _pressIds = <int, int>{};
+
+  void _reportDeviceScale(rive.StateMachine stateMachine) {
+    final viewScale = _viewScale;
+    if (viewScale == null) {
+      return;
+    }
+    final scale = viewScale *
+        (ui.PlatformDispatcher.instance.implicitView?.devicePixelRatio ?? 1);
+    if (scale != _deviceScale ||
+        !identical(stateMachine, _deviceScaleMachine)) {
+      _deviceScale = scale;
+      _deviceScaleMachine = stateMachine;
+      stateMachine.deviceScale = rive.Vec2D.fromValues(scale.dx, scale.dy);
+    }
+  }
+
+  /// Gives back a locked pointer, as when the widget leaves the tree.
+  void releasePointerLock() => _pointerLock.release();
+
+  @override
+  void dispose() {
+    _pointerLock.dispose();
+    super.dispose();
+  }
+
+  /// Whether [event] is indirect scroll input rather than a pointer gesture.
+  static bool isScrollEvent(PointerEvent event) =>
+      event is PointerScrollEvent ||
+      event is PointerScrollInertiaCancelEvent ||
+      event is PointerPanZoomStartEvent ||
+      event is PointerPanZoomUpdateEvent ||
+      event is PointerPanZoomEndEvent;
+
+  /// Maps a local-space delta into artboard space: [localToArtboard] with the
+  /// translation dropped, since a delta is a vector.
+  @nonVirtual
+  rive.Vec2D localDeltaToArtboard({
+    required Offset delta,
+    required rive.AABB artboardBounds,
+    required rive.Fit fit,
+    required Alignment alignment,
+    required Size size,
+    double scaleFactor = RiveDefaults.layoutScaleFactor,
+  }) {
+    rive.Vec2D map(Offset offset) => localToArtboard(
+          position: offset,
+          artboardBounds: artboardBounds,
+          fit: fit,
+          alignment: alignment,
+          size: size,
+          scaleFactor: scaleFactor,
+        );
+    return map(delta) - map(Offset.zero);
+  }
+
+  final _wheelMomentum = WheelMomentumDetector();
+
+  /// Dispatches indirect scroll input to [stateMachine].
+  ///
+  /// [delta] is artboard-space, and is the distance the content should move.
+  @protected
+  rive.HitResult dispatchScrollEvent(
+    rive.StateMachine stateMachine,
+    PointerEvent event,
+    rive.Vec2D position,
+    rive.Vec2D delta,
+  ) {
+    final rive.ScrollPhase phase;
+    var precise = true;
+    if (event is PointerScrollEvent) {
+      precise = event.kind == PointerDeviceKind.trackpad;
+      if (!precise) {
+        // A mouse wheel ends any trackpad gesture, as in rive.js.
+        _wheelMomentum.reset();
+      }
+      // Flutter web omits wheel phases, so detect the OS tail to release the band.
+      phase = precise &&
+              _wheelMomentum.isMomentum(
+                  event.scrollDelta,
+                  event.timeStamp.inMicroseconds /
+                      Duration.microsecondsPerMillisecond)
+          ? rive.ScrollPhase.momentum
+          : rive.ScrollPhase.update;
+    } else if (event is PointerScrollInertiaCancelEvent) {
+      phase = rive.ScrollPhase.inertiaCancel;
+    } else if (event is PointerPanZoomStartEvent) {
+      phase = rive.ScrollPhase.begin;
+    } else if (event is PointerPanZoomEndEvent) {
+      phase = rive.ScrollPhase.end;
+    } else {
+      phase = rive.ScrollPhase.update;
+    }
+    return stateMachine.pointerScroll(
+      position,
+      rive.ScrollEvent(delta: delta, phase: phase, precise: precise),
+      timeStamp: event.timeStamp.inMicroseconds / Duration.microsecondsPerSecond,
+    );
   }
 
   /// Dispatches a Flutter [PointerEvent] to [stateMachine], mapping it to the
@@ -106,16 +223,43 @@ base mixin RivePointerEventMixin on rive.RivePainter {
   /// artboard entirely. This keeps enter/exit symmetric on mobile.
   /// Mouse and trackpad pointers keep hovering after a release, so their exit
   /// is driven by a real [PointerExitEvent] from the framework instead.
+  ///
+  /// A drag listener or script that locks the pointer gets the platform's lock
+  /// (see [PointerLockPlatform]) and then moves by the mouse's raw movement.
   @protected
   rive.HitResult dispatchPointerEvent(
     rive.StateMachine stateMachine,
     PointerEvent event,
     rive.Vec2D position,
   ) {
+    _pointerLock.prepare(stateMachine);
+    _reportDeviceScale(stateMachine);
+    final result = _sendPointerEvent(stateMachine, event, position);
+    _pointerLock.sync(stateMachine,
+        fromMouse: event.kind == PointerDeviceKind.mouse);
+    // A drag moves its target without changing an input.
+    if (result != rive.HitResult.none || _pressIds.isNotEmpty) {
+      notifyListeners();
+    }
+    return result;
+  }
+
+  rive.HitResult _sendPointerEvent(
+    rive.StateMachine stateMachine,
+    PointerEvent event,
+    rive.Vec2D position,
+  ) {
+    // Flutter numbers each press anew, and the lock belongs to the mouse's.
+    final locked = event.kind == PointerDeviceKind.mouse
+        ? _pointerLock.lockedPointer
+        : null;
+    final pointer = locked ?? event.pointer;
     if (event is PointerDownEvent) {
-      return stateMachine.pointerDown(position, pointerId: event.pointer);
+      _pressIds[event.pointer] = pointer;
+      return stateMachine.pointerDown(position, pointerId: pointer);
     } else if (event is PointerUpEvent || event is PointerCancelEvent) {
-      final result = stateMachine.pointerUp(position, pointerId: event.pointer);
+      final result = stateMachine.pointerUp(position,
+          pointerId: _pressIds.remove(event.pointer) ?? pointer);
       if (!_pointerExitsOnUp(event.kind)) {
         return result;
       }
@@ -123,6 +267,10 @@ base mixin RivePointerEventMixin on rive.RivePainter {
           stateMachine.pointerExit(position, pointerId: event.pointer);
       return exitResult != rive.HitResult.none ? exitResult : result;
     } else if (event is PointerMoveEvent || event is PointerHoverEvent) {
+      if (locked != null) {
+        // The lock host moves the machine by the mouse's raw movement.
+        return rive.HitResult.none;
+      }
       return stateMachine.pointerMove(position, pointerId: event.pointer);
     } else if (event is PointerExitEvent) {
       return stateMachine.pointerExit(position, pointerId: event.pointer);

@@ -1,5 +1,5 @@
 local dependency = require('dependency')
-local luau = dependency.github('luigi-rosso/luau', 'rive_0_731')
+local luau = dependency.github('luigi-rosso/luau', 'rive_0_734_break')
 local libhydrogen = dependency.github('luigi-rosso/libhydrogen', 'rive_0_2')
 
 dofile('rive_build_config.lua')
@@ -47,6 +47,10 @@ do
     filter({ 'options:with-asan' })
     do
         defines({ 'LUAU_ENABLE_ASAN' })
+        if TESTING == true then
+            -- Move the Lua stack at every check so ASan catches stale stack pointers.
+            defines({ 'HARDSTACKTESTS=1' })
+        end
     end
 end
 

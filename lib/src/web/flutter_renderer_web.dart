@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'dart:typed_data';
 import 'dart:collection';
 
+import 'package:meta/meta.dart';
 import 'package:rive_native/utilities.dart';
 import 'package:rive_native/src/buffered_render_path.dart';
 import 'package:rive_native/src/rive_native_web.dart';
@@ -14,7 +15,9 @@ import 'package:rive_native/src/web/rive_renderer_web.dart';
 import 'package:rive_native/src/web/rive_web.dart';
 import 'package:rive_native/src/rive.dart' as rive;
 
-class FlutterRendererWeb extends WebRiveRenderer implements FlutterRenderer {
+class FlutterRendererWeb extends WebRiveRenderer
+    with FlutterMaskRenderer
+    implements FlutterRenderer {
   @override
   final ui.Canvas canvas;
 
@@ -26,22 +29,34 @@ class FlutterRendererWeb extends WebRiveRenderer implements FlutterRenderer {
             ),
             rive.Factory.flutter) {
     if (jsRendererPtr.isA<js.JSNumber>()) {
-      WebFlutterFactory.canvasLookup[(jsRendererPtr as js.JSNumber).toDartInt] =
+      WebFlutterFactory._canvasLookup[toPointer(jsRendererPtr)] =
           WeakReference(canvas);
     }
   }
 
   @override
   void dispose() {
+    // Not freed yet, so no other renderer can hold this address.
+    if (jsRendererPtr.isA<js.JSNumber>()) {
+      WebFlutterFactory._canvasLookup.remove(toPointer(jsRendererPtr));
+    }
     RiveWasm.deleteFlutterRenderer.callAsFunction(null, jsRendererPtr);
     jsRendererPtr = null;
   }
 }
 
+/// Native ids arrive as JS BigInts, which dart2js and dart2wasm hash to 0. They
+/// stay below 2^53, so a Number holds them exactly and keys the maps by value.
+@js.JS('Number')
+external int _key(js.JSBigInt id);
+
 class WebFlutterFactoryImage {
   ui.Image? image;
   final Completer<RenderImage?>? completer;
   WebFlutterFactoryImage() : completer = Completer();
+
+  /// Already decoded, so nothing waits on it.
+  WebFlutterFactoryImage.decoded(this.image) : completer = null;
 }
 
 class WebFlutterFactory extends WebFactory {
@@ -52,8 +67,18 @@ class WebFlutterFactory extends WebFactory {
     ),
   );
 
-  WebFlutterFactory._()
-      : super(RiveWasm.makeFlutterFactory.callAsFunction() as js.JSAny) {
+  WebFlutterFactory._() : super(0.toJS);
+
+  // Made on first use: reading Factory.flutter must not need the wasm, so that
+  // File.decode can report a failed init.
+  @override
+  js.JSAny get pointer => _pointer ??= _makeNative();
+  @override
+  set pointer(js.JSAny value) => _pointer = value;
+  js.JSAny? _pointer;
+
+  js.JSAny _makeNative() {
+    final pointer = RiveWasm.makeFlutterFactory.callAsFunction() as js.JSAny;
     RiveWasm.initFactoryCallbacks.callAsFunctionEx(
       null,
       pointer,
@@ -77,27 +102,33 @@ class WebFlutterFactory extends WebFactory {
       _deleteRenderer.toJS,
     );
     _finalizer.attach(this, pointer, detach: this);
+    return pointer;
   }
 
-  static final _pathLookup = HashMap<js.JSBigInt, ui.Path>();
-  static final _paintLookup = HashMap<js.JSBigInt, ui.Paint>();
+  static final _pathLookup = HashMap<int, ui.Path>();
+  static final _paintLookup = HashMap<int, ui.Paint>();
   static final _canvasLookup = HashMap<int, WeakReference<ui.Canvas>>();
-  static final _vertexBufferLookup = HashMap<js.JSBigInt, List<ui.Offset>>();
-  static final _indexBufferLookup = HashMap<js.JSBigInt, Uint16List>();
-  static get canvasLookup => _canvasLookup;
+  static final _vertexBufferLookup = HashMap<int, List<ui.Offset>>();
+  static final _indexBufferLookup = HashMap<int, Uint16List>();
+  @visibleForTesting
+  static HashMap<int, WeakReference<ui.Canvas>> get canvasLookup =>
+      _canvasLookup;
 
-  static final List<WebFlutterFactoryImage> _loadingImages = [];
-  static final images = HashMap<js.JSBigInt, WebFlutterFactoryImage>();
+  /// Images decoded while a file loads, which that file decode waits for.
+  /// Null outside a load so unrelated decodes are not awaited, see
+  /// https://github.com/rive-app/rive-flutter/issues/658.
+  static List<WebFlutterFactoryImage>? _loadingImages;
+  static final images = HashMap<int, WebFlutterFactoryImage>();
 
   @override
   Future<RenderImage?> decodeImage(Uint8List bytes) {
     final image = RiveWasm.makeFlutterRenderImage.callAsFunction(null, pointer);
     final imagePtr = (image as js.JSNumber).toDartInt;
     var flutterImage = WebFlutterFactoryImage();
-    WebFlutterFactory._loadingImages.add(flutterImage);
+    WebFlutterFactory._loadingImages?.add(flutterImage);
     var id = RiveWasm.flutterRenderImageId.callAsFunction(null, image)
         as js.JSBigInt;
-    images[id] = flutterImage;
+    images[_key(id)] = flutterImage;
     ui.decodeImageFromList(
       bytes,
       (uiImage) {
@@ -114,44 +145,95 @@ class WebFlutterFactory extends WebFactory {
     return flutterImage.completer!.future;
   }
 
+  @override
+  Future<RenderImage?> makeImageFromUiImage(ui.Image image) async {
+    final clone = image.clone();
+    final renderImage =
+        RiveWasm.makeFlutterRenderImage.callAsFunction(null, pointer);
+    final id = RiveWasm.flutterRenderImageId.callAsFunction(null, renderImage)
+        as js.JSBigInt;
+    images[_key(id)] = WebFlutterFactoryImage.decoded(clone);
+    RiveWasm.renderImageSetSize.callAsFunction(
+      null,
+      renderImage,
+      image.width.toJS,
+      image.height.toJS,
+    );
+    return WebRenderImage(renderImage as js.JSAny);
+  }
+
   static void _decodeRenderImageFromNative(
       int imagePtr, js.JSBigInt id, int dataPtr, int dataSize) {
     var flutterImage = WebFlutterFactoryImage();
-    WebFlutterFactory._loadingImages.add(flutterImage);
-    images[id] = flutterImage;
+    WebFlutterFactory._loadingImages?.add(flutterImage);
+    images[_key(id)] = flutterImage;
     var bytesList = Uint8List.fromList(RiveWasm.heap(dataPtr, dataSize));
     ui.decodeImageFromList(
       bytesList,
       (image) {
-        RiveWasm.renderImageSetSize.callAsFunction(
+        // By id, as the native image may be gone by now.
+        RiveWasm.renderImageDecoded.callAsFunction(
           null,
-          imagePtr.toJS,
+          _instance.pointer,
+          id,
           image.width.toJS,
           image.height.toJS,
         );
         flutterImage.image = image;
         flutterImage.completer?.complete();
+        if (!identical(images[_key(id)], flutterImage)) {
+          // Deleted while decoding: nothing will draw or dispose it.
+          image.dispose();
+        }
       },
     );
   }
 
   static void _deleteRenderImage(js.JSBigInt imageId) {
-    images.remove(imageId);
+    images.remove(_key(imageId))?.image?.dispose();
   }
 
-  static void _drawRenderPath(
-      int rendererPtr, js.JSBigInt pathId, js.JSBigInt paintId) {
-    var uiPath = _pathLookup[pathId];
-    var uiPaint = _paintLookup[paintId];
+  static void _drawRenderPath(int rendererPtr, js.JSBigInt pathId,
+      js.JSBigInt paintId, double opacity) {
+    var uiPath = _pathLookup[_key(pathId)];
+    var uiPaint = _paintLookup[_key(paintId)];
     var uiCanvas = _canvasLookup[rendererPtr]?.target;
     if (uiPath != null && uiCanvas != null && uiPaint != null) {
-      uiCanvas.drawPath(uiPath, uiPaint);
+      if (opacity != 1.0) {
+        // The renderer's modulated opacity, applied as the native factory
+        // does: a color filter, so no saveLayer is needed.
+        assert(uiPaint.colorFilter == null);
+        uiPaint.colorFilter = ui.ColorFilter.mode(
+          ui.Color.fromRGBO(0, 0, 0, opacity),
+          ui.BlendMode.dstIn,
+        );
+        uiCanvas.drawPath(uiPath, uiPaint);
+        uiPaint.colorFilter = null; // Reset for reuse
+      } else {
+        uiCanvas.drawPath(uiPath, uiPaint);
+      }
+    }
+  }
+
+  static ui.FilterQuality _filterQuality(ImageSampler sampler) =>
+      sampler.filter == ImageSamplerFilter.nearest
+          ? ui.FilterQuality.none
+          : ui.FilterQuality.high;
+
+  static ui.TileMode _tileMode(ImageSamplerWrap wrap) {
+    switch (wrap) {
+      case ImageSamplerWrap.repeat:
+        return ui.TileMode.repeated;
+      case ImageSamplerWrap.mirror:
+        return ui.TileMode.mirror;
+      case ImageSamplerWrap.clamp:
+        return ui.TileMode.clamp;
     }
   }
 
   static void _drawRenderImage(int rendererPtr, js.JSBigInt imageId,
-      int blendModeValue, double opacity) {
-    var image = WebFlutterFactory.images[imageId];
+      int samplerKey, int blendModeValue, double opacity) {
+    var image = WebFlutterFactory.images[_key(imageId)];
 
     var uiCanvas = _canvasLookup[rendererPtr]?.target;
     var uiImage = image?.image;
@@ -162,7 +244,7 @@ class WebFlutterFactory extends WebFactory {
         ui.Offset.zero,
         ui.Paint()
           ..blendMode = ui.BlendMode.values[blendModeValue]
-          ..filterQuality = ui.FilterQuality.high
+          ..filterQuality = _filterQuality(ImageSampler.fromKey(samplerKey))
           ..color = ui.Color.fromRGBO(255, 255, 255, opacity),
       );
     }
@@ -176,12 +258,13 @@ class WebFlutterFactory extends WebFactory {
       js.JSBigInt indexBufferPtr,
       int vertexCount,
       int indexCount,
+      int samplerKey,
       int blendModeValue,
       double opacity) {
-    var image = WebFlutterFactory.images[imagePtr];
-    var vertexBuffer = _vertexBufferLookup[vertexBufferPtr];
-    var uvBuffer = _vertexBufferLookup[uvBufferPtr];
-    var indexBuffer = _indexBufferLookup[indexBufferPtr];
+    var image = WebFlutterFactory.images[_key(imagePtr)];
+    var vertexBuffer = _vertexBufferLookup[_key(vertexBufferPtr)];
+    var uvBuffer = _vertexBufferLookup[_key(uvBufferPtr)];
+    var indexBuffer = _indexBufferLookup[_key(indexBufferPtr)];
 
     if (vertexBuffer == null || uvBuffer == null || indexBuffer == null) {
       return;
@@ -195,17 +278,18 @@ class WebFlutterFactory extends WebFactory {
     var uiCanvas = _canvasLookup[rendererPtr]?.target;
     var uiImage = image?.image;
     if (uiImage != null && uiCanvas != null) {
+      var sampler = ImageSampler.fromKey(samplerKey);
       uiCanvas.drawVertices(
         drawVertices,
         ui.BlendMode.srcOver,
         ui.Paint()
           ..blendMode = ui.BlendMode.values[blendModeValue]
           ..color = ui.Color.fromRGBO(255, 255, 255, opacity)
-          ..filterQuality = ui.FilterQuality.high
+          ..filterQuality = _filterQuality(sampler)
           ..shader = ui.ImageShader(
             uiImage,
-            ui.TileMode.clamp,
-            ui.TileMode.clamp,
+            _tileMode(sampler.wrapX),
+            _tileMode(sampler.wrapY),
             Float64List.fromList(
               <double>[
                 1 / uiImage.width,
@@ -235,12 +319,7 @@ class WebFlutterFactory extends WebFactory {
       int count, int fillRule) {
     var heapView = RiveWasm.heapView();
     var verbs = RiveWasm.heap(verbsPtr, count);
-    var uiPath = _pathLookup[pathId];
-    if (uiPath == null) {
-      _pathLookup[pathId] = uiPath = ui.Path();
-    } else {
-      uiPath.reset();
-    }
+    var uiPath = (_pathLookup[_key(pathId)] ??= ui.Path())..reset();
     uiPath.fillType = fillRule < ui.PathFillType.values.length
         ? ui.PathFillType.values[fillRule]
         : ui.PathFillType.nonZero;
@@ -280,7 +359,7 @@ class WebFlutterFactory extends WebFactory {
   }
 
   static void _clipRenderPath(int rendererPtr, js.JSBigInt pathId) {
-    var uiPath = _pathLookup[pathId];
+    var uiPath = _pathLookup[_key(pathId)];
     var uiCanvas = _canvasLookup[rendererPtr]?.target;
     if (uiPath != null && uiCanvas != null) {
       uiCanvas.clipPath(uiPath);
@@ -326,10 +405,7 @@ class WebFlutterFactory extends WebFactory {
 
   static void _updateRenderPaint(
       js.JSBigInt paintId, int dataPtr, int dataSize) {
-    var uiPaint = _paintLookup[paintId];
-    if (uiPaint == null) {
-      _paintLookup[paintId] = uiPaint = ui.Paint();
-    }
+    var uiPaint = _paintLookup[_key(paintId)] ??= ui.Paint();
 
     var reader = BinaryReader(RiveWasm.heapDataView(dataPtr, dataSize));
     var dirt = reader.readUint16();
@@ -356,6 +432,19 @@ class WebFlutterFactory extends WebFactory {
 
     if ((dirt & (PaintDirtFromNative.linear | PaintDirtFromNative.radial)) !=
         0) {
+      var xx = reader.readFloat32();
+      var xy = reader.readFloat32();
+      var yx = reader.readFloat32();
+      var yy = reader.readFloat32();
+      var tx = reader.readFloat32();
+      var ty = reader.readFloat32();
+      var gradientTransform = Float64List.fromList([
+        xx, xy, 0, 0,
+        yx, yy, 0, 0,
+        0, 0, 1, 0,
+        tx, ty, 0, 1,
+      ]);
+
       var stopCount = reader.readUint32();
       List<double> stops = [];
       List<ui.Color> colors = [];
@@ -370,7 +459,13 @@ class WebFlutterFactory extends WebFactory {
         var centerY = reader.readFloat32();
         var radius = reader.readFloat32();
         uiPaint.shader = ui.Gradient.radial(
-            ui.Offset(centerX, centerY), radius, colors, stops);
+          ui.Offset(centerX, centerY),
+          radius,
+          colors,
+          stops,
+          ui.TileMode.clamp,
+          gradientTransform,
+        );
       } else {
         var sx = reader.readFloat32();
         var sy = reader.readFloat32();
@@ -382,6 +477,8 @@ class WebFlutterFactory extends WebFactory {
           ui.Offset(ex, ey),
           colors,
           stops,
+          ui.TileMode.clamp,
+          gradientTransform,
         );
       }
     } else if ((dirt & PaintDirtFromNative.removeGradient) != 0) {
@@ -396,7 +493,7 @@ class WebFlutterFactory extends WebFactory {
       Uint16List.view(heap.buffer, heap.offsetInBytes, indicesSize),
     );
 
-    _indexBufferLookup[indexBufferId] = uiIndexBuffer;
+    _indexBufferLookup[_key(indexBufferId)] = uiIndexBuffer;
   }
 
   static void _updateVertexBuffer(
@@ -416,31 +513,34 @@ class WebFlutterFactory extends WebFactory {
       var y = vertices[index++];
       uiVertexBuffer[i] = ui.Offset(x, y);
     }
-    _vertexBufferLookup[vertexBufferId] = uiVertexBuffer;
+    _vertexBufferLookup[_key(vertexBufferId)] = uiVertexBuffer;
   }
 
   static void _deleteRenderPath(js.JSBigInt pathId) =>
-      _pathLookup.remove(pathId);
+      _pathLookup.remove(_key(pathId));
   static void _deleteRenderPaint(js.JSBigInt paintId) =>
-      _paintLookup.remove(paintId);
+      _paintLookup.remove(_key(paintId));
   static void _deleteVertexBuffer(js.JSBigInt bufferId) =>
-      _vertexBufferLookup.remove(bufferId);
+      _vertexBufferLookup.remove(_key(bufferId));
   static void _deleteIndexBuffer(js.JSBigInt bufferId) =>
-      _indexBufferLookup.remove(bufferId);
+      _indexBufferLookup.remove(_key(bufferId));
 
+  // Called synchronously from the native destructor, after dispose() has
+  // already removed the entry.
   static void _deleteRenderer(int renderer) {
-    if (_canvasLookup[renderer]?.target == null) {
-      _canvasLookup.remove(renderer);
-    }
+    _canvasLookup.remove(renderer);
   }
 
   @override
+  void startedDecodingFile() => _loadingImages = [];
+
+  @override
   Future<void> completedDecodingFile(bool success) async {
-    if (success) {
+    final loading = _loadingImages;
+    _loadingImages = null;
+    if (success && loading != null) {
       // these images belong to the RiveFile loaded, so wait for them to load before
       // completing the load.
-      var loading = List<WebFlutterFactoryImage>.from(_loadingImages);
-      _loadingImages.clear();
       for (final image in loading) {
         var completer = image.completer;
         if (completer != null) {
