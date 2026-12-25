@@ -704,6 +704,12 @@ class _RiveNativeFFI extends RiveNative {
         return;
       }
       rethrow;
+    } on MissingPluginException {
+      if (!io.Platform.isLinux) {
+        rethrow;
+      }
+      // An embedder with no Flutter plugins. Only Factory.rive needs one.
+      riveRendererUnavailableReason = 'this embedder has no rive_native plugin';
     }
   }
 }
