@@ -187,7 +187,8 @@ do
             end
             filter({ 'options:not no_rive_png' })
             do
-                links({ 'zlib', 'libpng' })
+                -- libpng needs zlib, and a single pass linker reads them in order.
+                links({ 'libpng', 'zlib' })
             end
             filter({ 'options:not no_rive_jpeg' })
             do
