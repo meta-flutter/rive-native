@@ -575,10 +575,21 @@ do
                 packages .. '/runtime/renderer/glad',
                 packages .. '/runtime/renderer/glad/include',
             })
-            links({ 'GL', 'dl' })
-            files({
-                'platform/linux/rive_native_linux.cpp',
-            })
+            if _OPTIONS['with_ihs'] then
+                -- ivi-homescreen: no GTK plugin and no libGL.  The option names
+                -- the static library built from platform/linux/ihs.
+                files({ 'platform/linux/rive_native_ihs.cpp' })
+                linkoptions({
+                    path.getabsolute(_OPTIONS['with_ihs']),
+                    '-Wl,--no-undefined',
+                })
+                links({ 'dl' })
+            else
+                links({ 'GL', 'dl' })
+                files({
+                    'platform/linux/rive_native_linux.cpp',
+                })
+            end
         end
     end
     filter({ 'options:not no-rive-decoders' })
@@ -616,6 +627,12 @@ do
         exceptionhandling('On')
     end
 end
+
+newoption({
+    trigger = 'with_ihs',
+    value = 'librive_ihs_host.a',
+    description = 'host the renderer in ivi-homescreen instead of the GTK plugin',
+})
 
 newoption({
     trigger = 'shared',

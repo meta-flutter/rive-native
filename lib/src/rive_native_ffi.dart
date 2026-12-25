@@ -13,6 +13,7 @@ import 'package:flutter/widgets.dart' hide Key;
 import 'package:flutter/widgets.dart' as flutter show Key;
 import 'package:rive_native/rive_native.dart';
 import 'package:rive_native/src/deferred_session_factory.dart';
+import 'package:rive_native/src/ffi/ihs_host.dart';
 import 'package:rive_native/src/ffi/rive_deferred_ffi.dart'
     show bindDeferredSessionRenderContext;
 import 'package:rive_native/src/ffi/dynamic_library_helper.dart';
@@ -199,10 +200,10 @@ base class _NativeRenderTexture extends RenderTexture {
   @override
   bool get canAcceptDeferredFrame {
     // No renderer yet, nothing can be in flight. Linux replays inside flush,
-    // so it never runs ahead.
+    // so it never runs ahead, except in ivi-homescreen.
     if (_deferredSession == nullptr ||
         _rendererPtr == nullptr ||
-        io.Platform.isLinux) {
+        (io.Platform.isLinux && IhsHost.instance == null)) {
       return true;
     }
     // Per texture: a session-global budget starves whichever textures tick
@@ -260,7 +261,16 @@ base class _NativeRenderTexture extends RenderTexture {
     var textures = _deadTextures.toList();
     _deadTextures.clear();
     for (final texture in textures) {
-      methodChannel.invokeMethod('removeTexture', {'id': texture});
+      _removeNativeTexture(texture);
+    }
+  }
+
+  void _removeNativeTexture(int id) {
+    final ihs = IhsHost.instance;
+    if (ihs != null) {
+      ihs.removeTexture(id);
+    } else {
+      methodChannel.invokeMethod('removeTexture', {'id': id});
     }
   }
 
@@ -284,28 +294,39 @@ base class _NativeRenderTexture extends RenderTexture {
     // Immediately update cached values in-case we redraw during udpate.
     _width = width;
     _height = height;
-    final result = await methodChannel.invokeMethod('createTexture', {
-      'width': width == 0 ? 1 : width,
-      'height': height == 0 ? 1 : height,
-      // Android reads it; the other platforms ignore it.
-      'hardwareBuffers': RiveNative.androidHardwareBuffers,
-    });
-    int? textureId = result['textureId'] as int?;
+    int? textureId;
+    final int rendererAddress;
+    final ihs = IhsHost.instance;
+    if (ihs != null) {
+      final created = await ihs.createTexture(
+          width == 0 ? 1 : width, height == 0 ? 1 : height);
+      textureId = created.textureId;
+      rendererAddress = created.renderer;
+    } else {
+      final result = await methodChannel.invokeMethod('createTexture', {
+        'width': width == 0 ? 1 : width,
+        'height': height == 0 ? 1 : height,
+        // Android reads it; the other platforms ignore it.
+        'hardwareBuffers': RiveNative.androidHardwareBuffers,
+      });
+      textureId = result['textureId'] as int?;
+      String renderer = result['renderer'] as String;
+      rendererAddress =
+          int.parse(renderer.substring(renderer.indexOf('x') + 1), radix: 16);
+    }
     // Disposed while the platform call was in flight: the texture it just
     // created would never be cleaned up through dispose(), so remove it now.
     if (_disposed) {
       if (textureId != null) {
-        methodChannel.invokeMethod('removeTexture', {'id': textureId});
+        _removeNativeTexture(textureId);
       }
       return;
     }
     _actualWidth = width;
     _actualHeight = height;
-    String renderer = result['renderer'] as String;
     // The new renderer never saw the session, the next attach must cross FFI.
     _leaveSessionAndDropHost();
-    _rendererPtr = Pointer<Void>.fromAddress(
-        int.parse(renderer.substring(renderer.indexOf('x') + 1), radix: 16));
+    _rendererPtr = Pointer<Void>.fromAddress(rendererAddress);
     // A new native renderer starts without inkbleed.
     if (_inkbleed) {
       _applyInkbleed();
@@ -609,9 +630,20 @@ class _RiveNativeFFI extends RiveNative {
       return;
     }
     try {
-      final result = await methodChannel.invokeMethod('getRenderContext', {});
-
-      String rendererContext = result['rendererContext'] as String;
+      final String rendererContext;
+      final ihs = IhsHost.instance;
+      if (ihs != null) {
+        final failure = await ihs.start();
+        if (failure != null) {
+          riveRendererUnavailableReason = failure;
+          return;
+        }
+        // Take the riveFactory() path below.
+        rendererContext = 'android';
+      } else {
+        final result = await methodChannel.invokeMethod('getRenderContext', {});
+        rendererContext = result['rendererContext'] as String;
+      }
       if (rendererContext == 'android') {
         // Linux also answers 'android' to take this riveFactory() path, but
         // only the Android library exports the backend calls.

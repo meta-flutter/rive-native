@@ -429,7 +429,9 @@ elif [[ $OS = "android" ]]; then
 
 elif [[ $machine = "linux" ]]; then
     # LTO doesn't work on linux right now (causes object files to not be recognized by the linker). Some versioning issue?
-    make_rive_native_plugin $machine $LINUX_ARCH --with-pic --no-lto --raw_shaders
+    # RIVE_IHS_HOST: the static library from platform/linux/ihs, for
+    # ivi-homescreen.
+    make_rive_native_plugin $machine $LINUX_ARCH --with-pic --no-lto --raw_shaders ${RIVE_IHS_HOST:+--with_ihs=$RIVE_IHS_HOST}
     if [[ $KIND = "--shared" ]]; then
         TARGET_DIR=../linux/bin/lib/$CONFIG$EXTRA_OUT
         mkdir -p $TARGET_DIR

@@ -1,0 +1,19 @@
+[package]
+name = "rive-ihs-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Hosts Rive's GPU renderer in ivi-homescreen, without GTK"
+publish = false
+
+[lib]
+name = "rive_ihs_host"
+crate-type = ["staticlib", "rlib"]
+
+# No dependencies: the package builds offline as it is.
+[dependencies]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
