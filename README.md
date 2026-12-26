@@ -31,6 +31,8 @@ dependency_overrides:
       ref: main
 ```
 
+Use it with `rive` 0.15.0, which is built against `rive_native` 0.2.0.
+
 `Factory.rive` needs ivi-homescreen 3.2.0 or newer on an EGL backend (`wayland-egl` or `drm-kms-egl`). On the Vulkan backends use `Factory.flutter`, which does not draw Rive's feathered edges.
 
 ### Drawing mode
