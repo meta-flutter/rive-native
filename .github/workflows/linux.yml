@@ -1,0 +1,50 @@
+name: linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The build in README.md.  Drawing needs a GPU and is not tested here.
+  ivi-homescreen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang make ninja-build python3 uuid-dev
+
+      - name: Check and test the Rust host
+        working-directory: native/platform/linux/ihs
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Build
+        run: |
+          cp runtime/renderer/src/shaders/Makefile.rive runtime/renderer/src/shaders/Makefile
+          (cd native/platform/linux/ihs && cargo build --release)
+          export RIVE_IHS_HOST=$PWD/native/platform/linux/ihs/target/release/librive_ihs_host.a
+          cd native
+          RIVE_BUILD_SYSTEM=ninja ./build.sh release flutter-runtime shared
+
+      - name: Check the library's functions
+        run: |
+          nm -D --defined-only native/out/release/linux/x64_shared/librive_native.so | awk '{print $3}' > symbols
+          for s in riveIhsAvailable riveIhsStart riveIhsCreateTexture riveIhsRemoveTexture; do
+            grep -qx "$s" symbols || { echo "::error::$s is missing"; exit 1; }
+          done
