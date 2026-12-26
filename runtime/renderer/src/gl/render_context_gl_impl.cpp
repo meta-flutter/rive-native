@@ -4071,6 +4071,24 @@ std::unique_ptr<RenderContext> RenderContextGLImpl::MakeContext(
           MakePLSImplRWTexture(),
           contextOptions.shaderCompilationMode);
     }
+#ifdef __linux__
+    // GLES with no pixel local storage of its own.  Not on Adreno, where
+    // framebuffer fetch is costly (see above).
+    if (capabilities.isGLES && capabilities.EXT_shader_framebuffer_fetch &&
+        !capabilities.isAdreno)
+    {
+      GLint maxDrawBuffers = 0;
+      glGetIntegerv(GL_MAX_DRAW_BUFFERS, &maxDrawBuffers);
+      if (maxDrawBuffers >= PLS_PLANE_COUNT)
+      {
+        return MakeContext(
+            rendererString,
+            capabilities,
+            MakePLSImplFramebufferFetch(),
+            contextOptions.shaderCompilationMode);
+      }
+    }
+#endif
 #endif
   }
 

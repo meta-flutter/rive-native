@@ -75,6 +75,11 @@
   #extension GL_KHR_blend_equation_advanced : require
 #endif
 
+// Up here because extensions have to be declared before any code.
+#if defined(@PLS_IMPL_FRAMEBUFFER_FETCH) && defined(@FRAGMENT)
+  #extension GL_EXT_shader_framebuffer_fetch : require
+#endif
+
 // Enable the necessary extensions for rendering the feather atlas.
 // NOTE: We do this here instead of render_atlas.glsl because extensions have to
 // be declared before any code.
@@ -611,6 +616,27 @@
   #endif
 
 #endif // PLS_IMPL_STORAGE_TEXTURE || PLS_IMPL_STORAGE_BUFFER
+
+#ifdef @PLS_IMPL_FRAMEBUFFER_FETCH
+
+  #define PLS_BLOCK_BEGIN
+  #define PLS_DECL4F(IDX, NAME) layout(location = IDX) inout mediump vec4 NAME
+  #define PLS_DECLUI(IDX, NAME) layout(location = IDX) inout highp uvec4 NAME
+  #define PLS_BLOCK_END
+
+  #define PLS_LOAD4F(PLANE) PLANE
+  #define PLS_LOADUI(PLANE) PLANE.r
+  #define PLS_STORE4F(PLANE, VALUE) PLANE = (VALUE)
+  #define PLS_STOREUI(PLANE, VALUE) PLANE.r = (VALUE)
+
+  // An inout that is not written keeps its value.
+  #define PLS_PRESERVE_4F(PLANE)
+  #define PLS_PRESERVE_UI(PLANE)
+
+  #define PLS_INTERLOCK_BEGIN
+  #define PLS_INTERLOCK_END
+
+#endif // PLS_IMPL_FRAMEBUFFER_FETCH
 
 #ifdef @PLS_IMPL_SUBPASS_LOAD
 

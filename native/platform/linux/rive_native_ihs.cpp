@@ -19,6 +19,7 @@
 #include "rive_native/deferred_consumer.hpp"
 #include "rive_native/deferred_host.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -200,7 +201,10 @@ extern "C" bool rive_ihs_rt_make_render_context(
     fprintf(stderr, "rive_native: no OpenGL ES functions\n");
     return false;
   }
-  auto context = rive::gpu::RenderContextGLImpl::MakeContext();
+  // A way back should a driver draw wrong without MSAA.
+  rive::gpu::RenderContextGLImpl::ContextOptions options;
+  options.disablePixelLocalStorage = getenv("RIVE_IHS_MSAA") != nullptr;
+  auto context = rive::gpu::RenderContextGLImpl::MakeContext(options);
   if (context == nullptr)
   {
     fprintf(stderr, "rive_native: Rive cannot use this GPU context\n");
@@ -208,9 +212,11 @@ extern "C" bool rive_ihs_rt_make_render_context(
   }
   fprintf(
       stderr,
-      "rive_native: rendering with %s, %s\n",
+      "rive_native: rendering with %s, %s, %s\n",
       glGetString(GL_RENDERER),
-      glGetString(GL_VERSION));
+      glGetString(GL_VERSION),
+      context->platformFeatures().supportsRasterOrderingMode ? "one sample"
+                                                             : "MSAA");
   g_renderThread = std::this_thread::get_id();
   g_context = context.release();
   rive_native::setRenderThreadRunner(runOnRenderThread);

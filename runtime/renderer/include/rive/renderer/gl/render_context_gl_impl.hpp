@@ -228,11 +228,13 @@ private:
   class PLSImplEXTNative;
   class PLSImplWebGL;
   class PLSImplRWTexture;
+  class PLSImplFramebufferFetch;
 
   static std::unique_ptr<PixelLocalStorageImpl> MakePLSImplEXTNative(
       const GLCapabilities&);
   static std::unique_ptr<PixelLocalStorageImpl> MakePLSImplWebGL();
   static std::unique_ptr<PixelLocalStorageImpl> MakePLSImplRWTexture();
+  static std::unique_ptr<PixelLocalStorageImpl> MakePLSImplFramebufferFetch();
 
   static std::unique_ptr<RenderContext> MakeContext(
       const char* rendererString,
