@@ -440,14 +440,15 @@ INLINE bool unpack_tessellated_path_vertex(
       if (isClosed)
       {
         tessSpokeIdx = int(spokeIndex0);
-        tessSpokeData = LOAD_TESS_SPOKE(tessSpokeIdx);
       }
     }
     else
     {
       tessSpokeIdx = replacementTessSpokeIdx;
-      tessSpokeData = replacementTessSpokeData;
     }
+    // Pick the index in the branches above and fetch here. Mesa's V3D compiler
+    // before 26.2.8 copies only .x of a fetched vector that a branch assigns.
+    tessSpokeData = LOAD_TESS_SPOKE(tessSpokeIdx);
     // TESS_FLAG_MIRRORED is not preserved at spokeIndex0.
     // Preserve it here. By not preserving this flag, the normal and
     // mirrored contour can both share the same contour record.
@@ -481,15 +482,17 @@ INLINE bool unpack_tessellated_path_vertex(
       edgeSpokeOffsets = -edgeSpokeOffsets;
     uint4 tessDataBeforeJoin = LOAD_TESS_SPOKE(
         tessSpokeIdx + edgeSpokeOffsets.x);
-    uint4 tessDataAfterJoin = LOAD_TESS_SPOKE(
-        tessSpokeIdx + edgeSpokeOffsets.y);
+    int afterJoinIdx = tessSpokeIdx + edgeSpokeOffsets.y;
+    uint4 tessDataAfterJoin = LOAD_TESS_SPOKE(afterJoinIdx);
     if ((tessDataAfterJoin.w & (TESS_FLAG_MIRRORED | 0xffffu)) !=
         (tessDataBeforeJoin.w & (TESS_FLAG_MIRRORED | 0xffffu)))
     {
       // We reached over into a new contour. The edge immediately after
       // this feather join is actually the first spoke in the countour.
-      tessDataAfterJoin = LOAD_TESS_SPOKE(int(spokeIndex0));
+      afterJoinIdx = int(spokeIndex0);
     }
+    // Fetched outside the branch for the same reason as tessSpokeData.
+    tessDataAfterJoin = LOAD_TESS_SPOKE(afterJoinIdx);
 
     featherJoinEdge0Theta = unpackTessTheta(tessDataBeforeJoin.z);
     float featherJoinEdge1Theta = unpackTessTheta(tessDataAfterJoin.z);

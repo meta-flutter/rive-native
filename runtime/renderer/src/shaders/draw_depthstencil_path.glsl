@@ -212,11 +212,13 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
     // The contour-closing spoke reached into our neighbor's contour. It needs
     // to either wrap back around to the starting spoke (fills, closed strokes),
     // or else stay clamped at the final spoke (open strokes).
-    tessSpokeData = LOAD_TESS_SPOKE(
-        isContourClosed(contourFlags) ? int(firstSpokeIndexMemory)
-                                      : tessSpokeIdx - 1);
-    contourIDWithFlags = tessSpokeData.w;
+    tessSpokeIdx = isContourClosed(contourFlags) ? int(firstSpokeIndexMemory)
+                                                 : tessSpokeIdx - 1;
   }
+  // Pick the index in the branch above and fetch here. Mesa's V3D compiler
+  // before 26.2.8 copies only .x of a fetched vector that a branch assigns.
+  tessSpokeData = LOAD_TESS_SPOKE(tessSpokeIdx);
+  contourIDWithFlags = tessSpokeData.w;
 
   // Pre-transformed by the tessellator.
   float2 screenCoord = uintBitsToFloat(tessSpokeData.xy);
