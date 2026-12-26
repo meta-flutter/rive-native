@@ -1,5 +1,53 @@
 # rive_native
 
+## About this repository
+
+This is a modified copy of Rive's [`rive_native`](https://pub.dev/packages/rive_native) package. It runs the Rive renderer in [ivi-homescreen](https://github.com/toyota-connected/ivi-homescreen) without GTK. It is not an official Rive repository, and the rest of this README is Rive's own.
+
+- `upstream` holds the packages as published on pub.dev, tagged `upstream-<version>`.
+- `main` adds our changes. To see them: `git diff upstream-0.2.0 main`.
+
+### Build for ivi-homescreen
+
+You need clang, Rust, Python 3, make, git and ninja. The first build downloads premake and the third-party sources.
+
+```bash
+cp runtime/renderer/src/shaders/Makefile.rive runtime/renderer/src/shaders/Makefile
+(cd native/platform/linux/ihs && cargo build --release)
+export RIVE_IHS_HOST=$PWD/native/platform/linux/ihs/target/release/librive_ihs_host.a
+cd native
+RIVE_BUILD_SYSTEM=ninja ./build.sh release flutter-runtime shared
+```
+
+The result is `native/out/release/linux/<arch>_shared/librive_native.so`. Install it as `librive_native_plugin.so` where the dynamic loader finds it, for example in a directory on `LD_LIBRARY_PATH`.
+
+Use this repository in the app's `pubspec.yaml`:
+
+```yaml
+dependency_overrides:
+  rive_native:
+    git:
+      url: https://github.com/meta-flutter/rive-native.git
+      ref: main
+```
+
+`Factory.rive` needs ivi-homescreen 3.2.0 or newer on an EGL backend (`wayland-egl` or `drm-kms-egl`). On the Vulkan backends use `Factory.flutter`, which does not draw Rive's feathered edges.
+
+### Drawing mode
+
+On OpenGL ES, Rive draws with framebuffer fetch where the driver has `EXT_shader_framebuffer_fetch` and four draw buffers, except on Adreno. Otherwise it uses 4x MSAA. The log names the mode at startup: `one sample` or `MSAA`.
+
+Set `RIVE_IHS_MSAA` to any value to force MSAA. Try it if a driver draws wrong, or for very dense vector art. Rive frames per second on a Raspberry Pi 5 at 1280x1440:
+
+| Scene (`example/assets`) | Framebuffer fetch | MSAA |
+| ------------------------ | ----------------- | ---- |
+| `hero.riv`               | 40                | 29   |
+| `rewards.riv`            | 33                | 24   |
+| `hunter_x_v2.riv`        | 7                 | 4    |
+| `tiger.riv`              | 3                 | 5    |
+
+---
+
 Rive Native is a Dart plugin that interfaces with the [core Rive C++ runtime](https://github.com/rive-app/rive-runtime), powered by the [Rive Renderer](https://rive.app/renderer).
 
 Additional documentation:
